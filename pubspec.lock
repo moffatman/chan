@@ -363,8 +363,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: chan_master
-      resolved-ref: a47ae825dab5724953e75090bbfd9de5d6e484af
+      ref: chan_forked_flutter
+      resolved-ref: "4e210e954d2e9e43fc39fec9de21d6757d72fcdf"
       url: "https://github.com/moffatman/extended_image.git"
     source: git
     version: "8.3.1"
