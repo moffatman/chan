@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -24,6 +25,8 @@ import 'package:chan/services/media.dart';
 import 'package:chan/services/network_logging.dart';
 import 'package:chan/services/pick_attachment.dart';
 import 'package:chan/services/settings.dart';
+import 'package:chan/services/soundposts.dart';
+import 'package:chan/services/streaming_mp4.dart';
 import 'package:chan/services/thread_watcher.dart';
 import 'package:chan/services/tls.dart';
 import 'package:chan/services/util.dart';
@@ -31,6 +34,7 @@ import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/widgets/shareable_posts.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:cookie_jar/cookie_jar.dart';
+import 'package:crypto/crypto.dart';
 import 'package:extended_image_library/extended_image_library.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -230,6 +234,7 @@ class Persistence extends ChangeNotifier {
 	static late final Directory shareCacheDirectory;
 	static late final Directory spanCacheDirectory;
 	static late final Directory savedAttachmentsDirectory;
+	static late final Directory permanentAttachmentsDirectory;
 	static late final CookieJar wifiCookies;
 	static late final CookieJar cellularCookies;
 	static CookieJar get currentCookies {
@@ -252,6 +257,7 @@ class Persistence extends ChangeNotifier {
 	static const sharedBoardsBoxName = 'boards';
 	static const sharedThreadsBoxName = 'threads';
 	static const savedAttachmentsDir = 'saved_attachments';
+	static const permanentAttachmentsDir = 'permanent_attachments';
 	static const fontsDir = 'ttf';
 	static late final DateTime appLaunchTime;
 	static (String?, ThreadIdentifier?)? _threadIdToBumpInHistory;
@@ -593,6 +599,7 @@ class Persistence extends ChangeNotifier {
 			}
 		}
 		savedAttachmentsDirectory = documentsDirectory.dir(savedAttachmentsDir);
+		permanentAttachmentsDirectory = documentsDirectory.dir(permanentAttachmentsDir);
 	}
 
 	static Future<void> initializeStatic() async {
@@ -864,9 +871,93 @@ class Persistence extends ChangeNotifier {
 		}
 	}
 
+	static String _cachedImageFilePath(String url) {
+		return temporaryDirectory.dir(cacheImageFolderName).file(keyToMd5(url)).path;
+	}
+
+	static Set<String> _attachmentCacheFilePaths(Attachment attachment) {
+		final paths = <String>{};
+		if (attachment.type == AttachmentType.image) {
+			paths.add(_cachedImageFilePath(attachment.url));
+		}
+		if (attachment.thumbnailUrl.isNotEmpty) {
+			paths.add(_cachedImageFilePath(attachment.thumbnailUrl));
+		}
+		final uri = Uri.tryParse(attachment.url);
+		if (uri != null && attachment.type.usesVideoPlayer) {
+			final videoFile = VideoServer.instance.optimisticallyGetFile(uri);
+			if (videoFile != null) {
+				paths.add(videoFile.path);
+			}
+			paths.add(MediaConversion.toMp4(uri).getDestination().path);
+		}
+		final soundSource = attachment.soundSource;
+		if (soundSource != null) {
+			final soundFile = VideoServer.instance.optimisticallyGetFile(soundSource);
+			if (soundFile != null) {
+				paths.add(soundFile.path);
+			}
+		}
+		return paths;
+	}
+
+	/// Box keys of threads which should work offline: saved threads and
+	/// threads currently open in tabs.
+	static Set<String> _threadsToKeepAttachmentsFor() {
+		final keys = <String>{};
+		for (final entry in sharedThreadStateBox.mapEntries) {
+			if (entry.value.savedTime != null) {
+				keys.add(entry.key);
+			}
+		}
+		for (final tab in tabs) {
+			if (!tab.incognito && tab.imageboardKey != null && tab.thread != null) {
+				keys.add(getThreadStateBoxKey(tab.imageboardKey!, tab.thread!));
+			}
+		}
+		return keys;
+	}
+
+	static Iterable<Attachment> _threadAttachments(Thread thread) sync* {
+		yield* thread.attachments;
+		for (final post in thread.posts_) {
+			yield* post.attachments_;
+		}
+	}
+
+	static Future<Set<String>> _attachmentPathsForThreads(Set<String> threadKeys, Set<String> Function(Attachment) pathsFor) async {
+		final paths = <String>{};
+		for (final key in threadKeys) {
+			Thread? thread;
+			try {
+				thread = await sharedThreadsBox.get(key);
+			}
+			catch (e, st) {
+				Future.error(e, st);
+			}
+			if (thread == null) {
+				continue;
+			}
+			for (final attachment in _threadAttachments(thread)) {
+				paths.addAll(pathsFor(attachment));
+			}
+		}
+		return paths;
+	}
+
+	/// Compute the set of files in the temporary directory which should never
+	/// be cleared, because they belong to threads that must work offline.
+	static Future<Set<String>> _getProtectedCacheFilePaths() async {
+		if (!Hive.isBoxOpen(sharedThreadStatesBoxName) || !Hive.isBoxOpen(sharedThreadsBoxName)) {
+			// Boxes not yet initialized, can't know what to protect
+			return {};
+		}
+		return _attachmentPathsForThreads(_threadsToKeepAttachmentsFor(), _attachmentCacheFilePaths);
+	}
+
 	static Future<void> clearFilesystemCaches(Duration? olderThan) async {
 		if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-			// The temporary directory is shared between applications, it's not safe to clear it. 
+			// The temporary directory is shared between applications, it's not safe to clear it.
 			return;
 		}
 		try {
@@ -874,6 +965,7 @@ class Persistence extends ChangeNotifier {
 			if (olderThan != null) {
 				deadline = DateTime.now().subtract(olderThan);
 			}
+			final protectedPaths = await _getProtectedCacheFilePaths();
 			int deletedSize = 0;
 			int deletedCount = 0;
 			await for (final child in temporaryDirectory.list(recursive: true).handleError(
@@ -883,7 +975,7 @@ class Persistence extends ChangeNotifier {
 				final stat = await child.stat();
 				if (stat.type == FileSystemEntityType.file) {
 					// Probably something from file_pickers
-					if ((deadline == null || stat.accessed.compareTo(deadline) < 0)) {
+					if ((deadline == null || stat.accessed.compareTo(deadline) < 0) && !protectedPaths.contains(child.path)) {
 						deletedSize += stat.size;
 						deletedCount++;
 						try {
@@ -972,6 +1064,8 @@ class Persistence extends ChangeNotifier {
 		final deadline = DateTime.now().subtract(olderThan);
 		final toPreserve = imageboards.expand((imageboard) => imageboard.persistence.savedPosts.values.map((v) => '${imageboard.key}/${v.post.board.toLowerCase()}/${v.post.threadId}')).toSet();
 		toPreserve.addAll(imageboards.expand((imageboard) => imageboard.persistence.browserState.threadWatches.keys.map((v) => '${imageboard.key}/${v.board.toLowerCase()}/${v.id}')));
+		// Threads open in tabs should never be considered "history" to clean
+		toPreserve.addAll(tabs.where((t) => !t.incognito && t.imageboardKey != null && t.thread != null).map((t) => '${t.imageboardKey}/${t.thread!.board.toLowerCase()}/${t.thread!.id}'));
 		final toDelete = sharedThreadStateBox.mapEntries.where((entry) {
 			final ts = entry.value;
 			return ts.youIds.isEmpty // no replies
@@ -1003,6 +1097,43 @@ class Persistence extends ChangeNotifier {
 				}
 			}
 		}
+		await _cleanupPermanentAttachmentFiles();
+	}
+
+	/// Permanent attachment files (documents dir) belong to saved threads and
+	/// open tabs. Delete files for threads that are no longer protected.
+	static Future<void> _cleanupPermanentAttachmentFiles() async {
+		try {
+			if (!await permanentAttachmentsDirectory.exists()) {
+				return;
+			}
+			final protectedPermanent = await _attachmentPathsForThreads(_threadsToKeepAttachmentsFor(), _permanentAttachmentFilePaths);
+			await for (final child in permanentAttachmentsDirectory.list(recursive: true)) {
+				if (child.statSync().type == FileSystemEntityType.file && !protectedPermanent.contains(child.path)) {
+					try {
+						print('Deleting unprotected permanent attachment: ${child.path}');
+						await child.delete();
+					}
+					catch (e, st) {
+						Future.error(e, st);
+					}
+				}
+			}
+		}
+		catch (e, st) {
+			Future.error(e, st);
+		}
+	}
+
+	static Set<String> _permanentAttachmentFilePaths(Attachment attachment) {
+		final paths = <String>{};
+		String permanentPath(String url) => permanentAttachmentsDirectory
+			.file(base64Url.encode(md5.convert(utf8.encode(url)).bytes)).path;
+		paths.add(permanentPath(attachment.url));
+		if (attachment.thumbnailUrl.isNotEmpty) {
+			paths.add(permanentPath(attachment.thumbnailUrl));
+		}
+		return paths;
 	}
 
 	Future<void> deleteAllData() async {
