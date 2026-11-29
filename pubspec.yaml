@@ -50,10 +50,6 @@ dependencies:
   share_plus: ^10.0.1
   extended_image_library: ^3.3.0
   flutter_inappwebview: ^6.0.0-beta.24+1
-  home_indicator:
-    git:
-      url: https://github.com/moffatman/flutter_home_indicator
-      ref: master
   linkify: ^4.1.0
   auto_size_text: ^3.0.0
   hive: ^2.0.1

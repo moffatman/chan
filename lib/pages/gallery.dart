@@ -44,7 +44,6 @@ import 'package:flutter/material.dart';
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'package:home_indicator/home_indicator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const double _thumbnailSize = 60;
@@ -391,22 +390,10 @@ class _GalleryPageState extends State<GalleryPage> {
 			return;
 		}
 		if (show && !showingOverlays) {
-			try {
-				await HomeIndicator.show();
-			}
-			on MissingPluginException {
-				// Might be incompatible platform
-			}
 			await showStatusBar();
 			showingOverlays = true;
 		}
 		else if (!show && showingOverlays) {
-			try {
-				await HomeIndicator.hide();
-			}
-			on MissingPluginException {
-				// Might be incompatible platform
-			}
 			await hideStatusBar();
 			showingOverlays = false;
 		}
@@ -1612,12 +1599,6 @@ Future<Attachment?> showGalleryPretagged({
 			additionalContextMenuActionsBuilder: additionalContextMenuActionsBuilder,
 		)
 	));
-	try {
-		await HomeIndicator.show();
-	}
-	on MissingPluginException {
-		// Might be incompatible platform
-	}
 	await showStatusBar();
 	return lastSelected;
 }

@@ -781,15 +781,6 @@ packages:
       url: "https://github.com/moffatman/hive.git"
     source: git
     version: "2.0.0"
-  home_indicator:
-    dependency: "direct main"
-    description:
-      path: "."
-      ref: master
-      resolved-ref: "7a5588a09981307f769a4850f5a616194d98949f"
-      url: "https://github.com/moffatman/flutter_home_indicator"
-    source: git
-    version: "2.0.2"
   html:
     dependency: "direct main"
     description:
