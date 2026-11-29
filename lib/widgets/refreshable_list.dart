@@ -3415,7 +3415,11 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 	}
 
 	bool _handleStatusBarTap() {
-		if (!mounted || controller.scrollController?.tryPosition == null) {
+		if (!mounted ||
+				!TickerMode.valuesOf(context).enabled ||
+				ModalRoute.of(context)?.isCurrent == false ||
+				controller.scrollController?.tryPosition == null
+		) {
 			// probably dead
 			return false;
 		}
