@@ -557,22 +557,34 @@ class FoolFuukaArchive extends ImageboardSiteArchive {
 			}
 			ImageboardFlag? flag;
 			if (data.querySelector('.flag') case final flagElement?) {
-				final pathParts = Uri.parse(flagElement.parent!.attributes['href']!).pathSegments;
-				final String imagePath;
-				if (pathParts[1] == 'troll_country') {
-					// /$board/troll_country/$code
-					imagePath = '/image/flags/${pathParts[0]}/${pathParts[2].toLowerCase()}.gif';
+				final href = flagElement.parent!.attributes['href'];
+				final String? imagePath;
+				if (href != null) {
+					final pathParts = Uri.parse(href).pathSegments;
+					if (pathParts[1] == 'troll_country') {
+						// /$board/troll_country/$code
+						imagePath = '/image/flags/${pathParts[0]}/${pathParts[2].toLowerCase()}.gif';
+					}
+					else {
+						// /$board/country/$code
+						imagePath = '/image/country/${pathParts[2].toLowerCase()}.gif';
+					}
+				}
+				else if (flagElement.classes.tryFirstWhere((c) => c.startsWith('flag-')) case final flagClass?) {
+					imagePath = '/image/country/${flagClass.substring(5).toLowerCase()}.gif';
 				}
 				else {
-					// /$board/country/$code
-					imagePath = '/image/country/${pathParts[2].toLowerCase()}.gif';
+					// No idea
+					imagePath = null;
 				}
-				flag = ImageboardFlag(
-					imageHeight: 11,
-					imageWidth: 16,
-					name: flagElement.attributes['title']!.beforeFirst('.'),
-					imageUrl: Uri.https(staticUrl, imagePath).toString()
-				);
+				if (imagePath != null) {
+					flag = ImageboardFlag(
+						imageHeight: 11,
+						imageWidth: 16,
+						name: flagElement.attributes['title']!.beforeFirst('.'),
+						imageUrl: Uri.https(staticUrl, imagePath).toString()
+					);
+				}
 			}
 			final asPost = Post(
 				board: board,
