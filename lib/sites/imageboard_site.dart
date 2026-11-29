@@ -2565,7 +2565,7 @@ abstract class ImageboardSite extends ImageboardSiteArchive {
 				}
 			}
 		}
-		throw Exception('Search failed - exhausted all archives\n${errors.entries.map((e) => '${e.key.name}: ${e.value.toStringDio()}').join('\n')}');
+		throw ImageboardArchiveException(errors);
 	}
 	Uri? getSpoilerImageUrl(Attachment attachment, {Thread? thread}) => null;
 	Future<ImageboardReportMethod> getPostReportMethod(PostIdentifier post, {CancelToken? cancelToken}) async {
