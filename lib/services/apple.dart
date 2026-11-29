@@ -65,7 +65,9 @@ Future<void> initializeAppleChannel() async {
 			double inset(String key) => (arguments[key] as num?)?.toDouble() ?? 0;
 			duoLayout.value = side == null ? null : (
 				side: side,
-				padding: EdgeInsets.fromLTRB(inset('left'), inset('top'), inset('right'), inset('bottom'))
+				padding: arguments.containsKey('top')
+					? EdgeInsets.fromLTRB(inset('left'), inset('top'), inset('right'), inset('bottom'))
+					: null
 			);
 		}
 	});
@@ -142,8 +144,8 @@ Future<List<String>> getUIFontFamilyNames() async {
 	return result;
 }
 
-/// Insets for the system bar's edge; [AxisDirection.up] uses the top navbar.
-typedef DuoLayout = ({AxisDirection side, EdgeInsets padding});
+/// The system bar's edge and any clearance provided by the native bar layout.
+typedef DuoLayout = ({AxisDirection side, EdgeInsets? padding});
 
 extension DuoLayoutProperties on DuoLayout {
 	bool get hasSidebar => side == AxisDirection.left || side == AxisDirection.right;

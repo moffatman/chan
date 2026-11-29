@@ -858,6 +858,7 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
   // Keep the inputs to the applied layout together for the next layout pass.
   ({
     _PaginationGeometry pages,
+    Axis axis,
     double crossAxisExtent,
     double visibleExtent,
     int? revealIndex,
@@ -868,7 +869,12 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
   final Animation<double> _viewportAnimation;
   bool animateViewportChanges;
   VoidCallback onViewportChanged;
-  ({int page, double offset, _ViewportSnapshot? snapshot})? _viewportTransition;
+  ({
+    int page,
+    double offset,
+    _ViewportSnapshot? snapshot,
+    int? selectedIndex,
+  })? _viewportTransition;
   bool _viewportAnimationPending = false;
   int _viewportAnimationGeneration = 0;
   double get _viewportAnimationProgress =>
@@ -893,6 +899,7 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
   bool _previousPreferredExtentNeedsMeasurement = true;
   bool _preferredExtentNeedsMeasurement = true;
   bool _didCorrectInitialSelectedPage = false;
+  int? _visibleSelectedIndex;
 
   double _offsetToReveal(int index, double pixels, double visibleExtent) {
     // Status elements and controls may cover the entire remaining viewport.
@@ -1449,8 +1456,13 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
   }
 
   void _startViewportAnimation(int page, double scrollOffset,
-      {_ViewportSnapshot? snapshot}) {
-    _viewportTransition = (page: page, offset: scrollOffset, snapshot: snapshot);
+      {_ViewportSnapshot? snapshot, int? selectedIndex}) {
+    _viewportTransition = (
+      page: page,
+      offset: scrollOffset,
+      snapshot: snapshot,
+      selectedIndex: selectedIndex,
+    );
     _viewportAnimationPending = true;
     final generation = ++_viewportAnimationGeneration;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1487,13 +1499,22 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
     final revealIndex = _keepSelectedVisible && _isValidIndex(_selectedIndex)
         ? _selectedIndex
         : null;
-    final viewportChanged = previous?.viewportExtent != viewportExtent;
+    final axisChanged =
+        previousLayout != null && previousLayout.axis != constraints.axis;
+    final viewportChanged =
+        axisChanged || previous?.viewportExtent != viewportExtent;
+    // A new status-bar inset can interrupt the resize animation while its
+    // target tab is temporarily behind the bar.
+    final keepSelectedPage = _isValidIndex(_selectedIndex) &&
+        (_visibleSelectedIndex == _selectedIndex ||
+            _viewportTransition?.selectedIndex == _selectedIndex);
     final restoreSelectedPage = !_keepSelectedVisible &&
         previousLayout?.revealIndex != null &&
         _isValidIndex(_selectedIndex);
     if (isViewportAnimating &&
         (_keepSelectedVisible ||
             !animateViewportChanges ||
+            axisChanged ||
             constraints.axis != Axis.vertical ||
             previous?.itemCount != _itemCount)) {
       _viewportTransition = null;
@@ -1512,6 +1533,7 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
         previous.itemsPerPage == resolvedItemsPerPage &&
         scrollOffset >= previous.offsetForPage(previous.pageCount - 1) - 1;
     if (!_keepSelectedVisible && animateViewportChanges &&
+        !axisChanged &&
         constraints.axis == Axis.vertical &&
         previous != null &&
         (viewportChanged || restoreSelectedPage) &&
@@ -1521,14 +1543,17 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
       // transition, while the sliver still uses the previous page geometry.
       final oldPage =
           _viewportTransition?.page ?? previous.pageAt(scrollOffset).round();
-      final targetPage = restoreSelectedPage
-          ? next.pageForItem(_selectedIndex!)
+      final selectedIndex =
+          restoreSelectedPage || keepSelectedPage ? _selectedIndex : null;
+      final targetPage = selectedIndex != null
+          ? next.pageForItem(selectedIndex)
           : next.pageAfterResize(previous, oldPage);
       _startViewportAnimation(targetPage, scrollOffset,
-          snapshot: _captureViewport());
+          snapshot: _captureViewport(), selectedIndex: selectedIndex);
     }
     _layout = (
       pages: next,
+      axis: constraints.axis,
       crossAxisExtent: constraints.crossAxisExtent,
       visibleExtent: visibleExtent,
       revealIndex: revealIndex,
@@ -1564,9 +1589,12 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
         page = _pageCount - 1;
       } else if (restoreSelectedPage) {
         page = next.pageForItem(_selectedIndex!);
-      } else if (previous.itemsPerPage != next.itemsPerPage ||
+      } else if (axisChanged ||
+          previous.itemsPerPage != next.itemsPerPage ||
           (previous.pageExtent - next.pageExtent).abs() > 0.000001) {
-        page = next.pageAfterResize(previous, oldPage);
+        page = keepSelectedPage
+            ? next.pageForItem(_selectedIndex!)
+            : next.pageAfterResize(previous, oldPage);
       } else if (previous.itemCount != next.itemCount ||
           previous.leadingSlots != next.leadingSlots) {
         page = next.clampPage(oldPage);
@@ -1614,6 +1642,16 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
     super.performLayout();
 
     if (geometry?.scrollOffsetCorrection == null) {
+      _visibleSelectedIndex = null;
+      if (visibleExtent > 0 && _isValidIndex(_selectedIndex)) {
+        final index = _selectedIndex!;
+        final start = _layoutOffsetForIndex(index);
+        final end = start + _animatedExtentForIndex(index);
+        if (start < scrollOffset + visibleExtent - precisionErrorTolerance &&
+            end > scrollOffset + precisionErrorTolerance) {
+          _visibleSelectedIndex = index;
+        }
+      }
       final pageAlignedExtent = _pageAlignedExtent;
       final hasRoom = !_keepSelectedVisible || visibleExtent > 0;
       // Keep the list laid out and its offset intact when the status area and

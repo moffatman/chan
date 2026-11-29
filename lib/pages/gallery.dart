@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:math';
 import 'dart:ui';
@@ -237,7 +238,7 @@ class _GalleryPageState extends State<GalleryPage> {
 			final screenHeight = mediaQueryData.size.height;
 			final screenTopViewPadding = mediaQueryData.viewPadding.top;
 			final screenBottomViewPadding = mediaQueryData.viewPadding.bottom;
-			final gridViewHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && (Persistence.settings.useStatusBarWorkaround ?? false)) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
+			final gridViewHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && Persistence.settings.useStatusBarWorkaround == true) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
 			final gridViewRowCount = (gridViewHeight / (Settings.instance.thumbnailSize * 1.5)).ceil();
 			final gridViewSquareSize = gridViewHeight / gridViewRowCount;
 			final gridViewWidthEstimate = ((widget.attachments.length + 1) / gridViewRowCount).ceil() * gridViewSquareSize;
@@ -596,7 +597,7 @@ class _GalleryPageState extends State<GalleryPage> {
 		final screenWidth = mediaQueryData.size.width;
 		final screenTopViewPadding = mediaQueryData.viewPadding.top;
 		final screenBottomViewPadding = mediaQueryData.viewPadding.bottom;
-		final maxHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && (Persistence.settings.useStatusBarWorkaround ?? false)) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
+		final maxHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && Persistence.settings.useStatusBarWorkaround == true) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
 		final maxRowCount = (maxHeight / (Settings.instance.thumbnailSize * 1.5)).ceil();
 		final squareSize = maxHeight / maxRowCount;
 		final visibleSquaresPerRow = (screenWidth / squareSize).floor();
@@ -896,7 +897,9 @@ class _GalleryPageState extends State<GalleryPage> {
 		final duo = context.watch<DuoLayout?>();
 		final layoutInsets = MediaQuery.paddingOf(context).copyWith(
 			left: duo?.side == AxisDirection.left ? 0 : null,
-			right: duo?.side == AxisDirection.right ? 0 : null
+			top: duo?.side == AxisDirection.up ? 0 : null,
+			right: duo?.side == AxisDirection.right ? 0 : null,
+			bottom: Platform.isIOS && widget.updateOverlays ? 0 : null
 		);
 		final zone = widget.zone;
 		final onThreadSelected = widget.onThreadSelected;
