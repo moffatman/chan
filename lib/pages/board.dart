@@ -1254,35 +1254,28 @@ class BoardPageState extends State<BoardPage> {
 					dimWhenDisabled: false,
 					icon: DefaultTextStyle.merge(
 						style: CommonTextStyles.w600,
-						child: Wrap(
-							alignment: WrapAlignment.center,
-							crossAxisAlignment: WrapCrossAlignment.center,
-							children: [
-								Row(
-									mainAxisSize: MainAxisSize.min,
-									children: [
-										if (context.read<PersistentBrowserTab?>()?.incognito ?? false) ...[
-											const Icon(CupertinoIcons.eyeglasses),
+						child: FittedBox(
+							fit: BoxFit.contain,
+							child: Row(
+								mainAxisSize: MainAxisSize.min,
+								crossAxisAlignment: CrossAxisAlignment.center,
+								children: [
+									if (context.read<PersistentBrowserTab?>()?.incognito ?? false) ...[
+										const Icon(CupertinoIcons.eyeglasses),
+										const Text(' ')
+									],
+									if (imageboard != null) ...[
+										if (ImageboardRegistry.instance.count > 1) ...[
+											ImageboardIcon(
+												boardName: board?.name
+											),
 											const Text(' ')
-										],
-										if (imageboard != null) ...[
-											if (ImageboardRegistry.instance.count > 1) ...[
-												ImageboardIcon(
-													boardName: board?.name
-												),
-												const Text(' ')
-											]
 										]
-									]
-								),
-								Row(
-									mainAxisSize: MainAxisSize.min,
-									children: [
-										Flexible(child: AutoSizeText(navigationBarBoardName, minFontSize: 9, maxLines: 1)),
-										if (widget.allowChangingBoard) const Icon(Icons.arrow_drop_down)
-									]
-								)
-							]
+									],
+									Flexible(child: AutoSizeText(navigationBarBoardName, minFontSize: 9, maxLines: 1)),
+									if (widget.allowChangingBoard) const Icon(Icons.arrow_drop_down)
+								]
+							)
 						)
 					)
 				),
