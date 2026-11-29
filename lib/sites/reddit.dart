@@ -342,32 +342,46 @@ class _SiteRedditInterceptor extends InterceptorBase {
 
 class SiteReddit extends ImageboardSite {
 	final _interceptorLock = Mutex();
-	(int, DateTime)? _earliestKnown;
-	(int, DateTime)? _latestKnown;
 	final _lastFailedMoreChildrenApiCall = <CookieJar, DateTime>{};
 
 	@override
 	bool migrateFromPrevious(SiteReddit oldSite) {
-		_earliestKnown = oldSite._earliestKnown;
-		_latestKnown = oldSite._latestKnown;
 		_lastFailedMoreChildrenApiCall.addAll(oldSite._lastFailedMoreChildrenApiCall);
 		return super.migrateFromPrevious(oldSite);
 	}
 
-	void _updateTimeEstimateData(int id, DateTime time) {
-		if (_earliestKnown == null || id < _earliestKnown!.$1) {
-			_earliestKnown = (id, time);
-		}
-		if (_latestKnown == null || id > _latestKnown!.$1) {
-			_latestKnown = (id, time);
-		}
-	}
+	static const _idEpochMilliseconds = 1119484800000; // 2005-06-23 UTC.
+	// Legacy comment IDs and Unix seconds sampled from known creation times.
+	// Earlier history is only a coarse estimate between Reddit's epoch and 2024.
+	static const _legacyCommentTimes = [
+		(0, 1119484800),
+		(45591236669, 1712228837),
+		(45893848936, 1715099184),
+		(49684840489, 1747937248),
+		(50795698811, 1756841707),
+		(54578366474, 1786273938),
+		(55151344595, 1790392115),
+		(55495485826, 1792451513)
+	];
+
 	DateTime _estimateTime(int id) {
-		if (_earliestKnown == null || _latestKnown == null) {
-			return DateTime(2000);
+		if (id >= (1 << 62)) {
+			// New IDs reserve bit 62 and store milliseconds above the low 21 bits.
+			return DateTime.fromMillisecondsSinceEpoch(
+				((id - (1 << 62)) >> 21) + _idEpochMilliseconds,
+				isUtc: true
+			);
 		}
-		final slope = (_latestKnown!.$2.millisecondsSinceEpoch - _earliestKnown!.$2.millisecondsSinceEpoch) / (_latestKnown!.$1 - _earliestKnown!.$1);
-		return DateTime.fromMillisecondsSinceEpoch((slope * (id - _earliestKnown!.$1)).round() + _earliestKnown!.$2.millisecondsSinceEpoch);
+		var upperIndex = 1;
+		while (upperIndex < _legacyCommentTimes.length - 1 && id > _legacyCommentTimes[upperIndex].$1) {
+			upperIndex++;
+		}
+		final (lowerId, lowerSeconds) = _legacyCommentTimes[upperIndex - 1];
+		final (upperId, upperSeconds) = _legacyCommentTimes[upperIndex];
+		// Interpolate within the samples; extrapolate using the last interval afterwards.
+		final milliseconds = lowerSeconds * 1000 +
+			((id - lowerId) / (upperId - lowerId) * (upperSeconds - lowerSeconds) * 1000).round();
+		return DateTime.fromMillisecondsSinceEpoch(milliseconds, isUtc: true);
 	}
 
 	SiteReddit({
@@ -1289,7 +1303,6 @@ class SiteReddit extends ImageboardSite {
 			upvotes: (data['score_hidden'] == true || data['hide_score'] == true) ? null : data['score'] as int?,
 			capcode: data['distinguished'] as String?
 		);
-		_updateTimeEstimateData(asPost.id, asPost.time);
 		return Thread(
 			board: data['subreddit'] as String,
 			title: unescape.convert(data['title'] as String).trim().nonEmptyOrNull,
@@ -1544,7 +1557,6 @@ class SiteReddit extends ImageboardSite {
 		if (singleRequest != null) {
 			childIdsToExpect.addAll(postIds);
 			await for (final post in _getStubPostsSingle(thread.identifier, singleRequest.id, singleRequest.depth, priority: priority, cancelToken: cancelToken)) {
-				_updateTimeEstimateData(post.id, post.time);
 				newPosts[post.id] = post;
 			}
 		}
@@ -1623,7 +1635,6 @@ class SiteReddit extends ImageboardSite {
 							attachments_: const [],
 							upvotes: doc.querySelector('.score.unvoted')?.attributes['title']?.tryParseInt
 						);
-						_updateTimeEstimateData(post.id, post.time);
 						newPosts[id] = post;
 						if (!(doc.querySelector('.numchildren')?.text.contains('(0 children)') ?? true)) {
 							newPostsWithReplies.add(id);
@@ -1640,7 +1651,6 @@ class SiteReddit extends ImageboardSite {
 				childIdsToExpect.clear();
 				childIdsToExpect.add(postIds.first);
 				await for (final post in _getStubPostsSingle(thread.identifier, postIds.first, null, priority: priority, cancelToken: cancelToken)) {
-					_updateTimeEstimateData(post.id, post.time);
 					newPosts[post.id] = post;
 				}
 			}
@@ -1804,7 +1814,6 @@ class SiteReddit extends ImageboardSite {
 			if (childContainer['kind'] == 't1') {
 				final post = await _makePost(child, thread: thread, cancelToken: cancelToken);
 				yield post;
-				_updateTimeEstimateData(post.id, post.time);
 				if (child['replies'] case {'data': {'children': List children}}) {
 					yield* _makeReplies(thread, children, post, cancelToken);
 				}
