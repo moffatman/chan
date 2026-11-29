@@ -1384,7 +1384,7 @@ final appearanceSettings = [
 			false: (null, 'Right')
 		}
 	),
-	if (Platform.isAndroid && Settings.featureStatusBarWorkaround) const SwitchSettingWidget(
+	if (Settings.featureStatusBarWorkaround) const SwitchSettingWidget(
 		description: 'Use status bar workaround',
 		icon: CupertinoIcons.device_phone_portrait,
 		helpText: 'Some devices have a bug in their Android ROM, where the status bar cannot be properly hidden.\n\nIf this workaround is enabled, the status bar will not be hidden when opening the gallery.',

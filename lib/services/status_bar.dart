@@ -1,17 +1,13 @@
+import 'dart:ui' show PlatformDispatcher;
+
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/settings.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 Future<void> showStatusBar() async {
-	if (Settings.featureStatusBarWorkaround && Persistence.settings.useStatusBarWorkaround == true) {
-		await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-	}
-	else {
-		_guessWorkaround();
-		await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-	}
+	_guessWorkaround();
+	await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 }
 
 Future<void> hideStatusBar() async {
@@ -27,6 +23,7 @@ Future<void> hideStatusBar() async {
 Size? _lastSize;
 
 void _guessWorkaround() {
+	if (!Settings.featureStatusBarWorkaround || Persistence.settings.useStatusBarWorkaround == true) return;
 	final currentSize = MediaQueryData.fromView(PlatformDispatcher.instance.views.first).size;
 	if (currentSize != _lastSize && _lastSize != null) {
 		final previousValue = Persistence.settings.useStatusBarWorkaround;
