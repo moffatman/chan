@@ -428,7 +428,9 @@ class _ChanceDrawerState extends State<ChanceDrawer> with SingleTickerProviderSt
 						message: 'Unwatched thread',
 						onUndo: () async {
 							await watch.imageboard.notifications.insertWatch(watch.item);
-							setState(() {});
+							if (mounted) {
+								setState(() {});
+							}
 						}
 					);
 				},
@@ -485,7 +487,9 @@ class _ChanceDrawerState extends State<ChanceDrawer> with SingleTickerProviderSt
 						onUndo: () async {
 							state.showInHistory = true;
 							await state.save();
-							setState(() {});
+							if (mounted) {
+								setState(() {});
+							}
 						}
 					);
 				},
@@ -564,7 +568,9 @@ class _ChanceDrawerState extends State<ChanceDrawer> with SingleTickerProviderSt
 						onUndo: () {
 							state.savedTime = oldSavedTime ?? DateTime.now();
 							state.save();
-							setState(() {});
+							if (mounted) {
+								setState(() {});
+							}
 						}
 					);
 				},
@@ -769,7 +775,11 @@ class _ChanceDrawerState extends State<ChanceDrawer> with SingleTickerProviderSt
 														setState(() {});
 													}
 												),
-												...thread_actions.getWatchedThreadsActions(context, onMutate: () => setState(() {}))
+												...thread_actions.getWatchedThreadsActions(context, onMutate: () {
+													if (mounted) {
+														setState(() {});
+													}
+												})
 											]
 										);
 									}
@@ -818,7 +828,11 @@ class _ChanceDrawerState extends State<ChanceDrawer> with SingleTickerProviderSt
 													icon: CupertinoIcons.delete,
 													isDestructiveAction: true,
 													title: 'Unsave all',
-													onPressed: () => thread_actions.unsaveAllSavedThreads(context, onMutate: () => setState(() {}))
+													onPressed: () => thread_actions.unsaveAllSavedThreads(context, onMutate: () {
+														if (mounted) {
+															setState(() {});
+														}
+													})
 												)
 											]
 										);
