@@ -958,7 +958,7 @@ class ThreadRow extends StatelessWidget {
 				)
 			]
 		);
-		final container = Container(
+		final container0 = Container(
 			decoration: BoxDecoration(
 				color: (isSelected || (settings.materialStyle && Material.maybeOf(context)?.color == theme.backgroundColor)) ? null : theme.backgroundColor,
 				border: style.isGrid ? Border.all(color: borderColor) : null,
@@ -985,6 +985,10 @@ class ThreadRow extends StatelessWidget {
 				child: child
 			) : child
 		);
+		// For the BoxShadow
+		final container = isSelected ? ClipRect(
+			child: container0
+		) : container0;
 		return style.isGrid ? TransformedMediaQuery(
 			transformation: (context, mq) => mq.copyWith(
 				textScaler: ChainedLinearTextScaler(
