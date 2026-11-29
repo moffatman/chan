@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:chan/main.dart';
 import 'package:chan/models/attachment.dart';
+import 'package:chan/models/board.dart';
 import 'package:chan/models/thread.dart';
 import 'package:chan/pages/master_detail.dart';
 import 'package:chan/pages/overscroll_modal.dart';
@@ -1692,14 +1693,16 @@ class ThreadPageState extends State<ThreadPage> {
 	@override
 	Widget build(BuildContext context) {
 		_parentTab = context.watchIdentity<PersistentBrowserTab?>();
+		final tabBoardKey = context.select<PersistentBrowserTab?, BoardKey?>((t) => t?.boardKey);
 		final imageboard = context.watch<Imageboard>();
 		final site = imageboard.site;
 		final theme = context.watch<SavedTheme>();
+		final isDetailPaneForSameBoard = (context.watch<MasterDetailLocation?>()?.isDetail ?? false) && tabBoardKey == widget.thread.boardKey;
 		final titleText =
 			(persistentState.thread?.title ?? site.getThreadFromCatalogCache(widget.thread)?.title)?.nonEmptyOrNull
 			?? (persistentState.thread ?? site.getThreadFromCatalogCache(widget.thread))?.posts_.first.buildText().nonEmptyOrNull;
 		String title;
-		if (site.supportsMultipleBoards && !site.hasSharedIdSpace) {
+		if (site.supportsMultipleBoards && !site.hasSharedIdSpace && !isDetailPaneForSameBoard) {
 			if (titleText != null) {
 				title = '${site.formatBoardName(widget.thread.board)} - $titleText';
 			}
@@ -1773,14 +1776,14 @@ class ThreadPageState extends State<ThreadPage> {
 									child: Padding(
 										padding: const EdgeInsets.only(top: 8, bottom: 8),
 										child: Row(
-											mainAxisAlignment: MainAxisAlignment.center,
-											mainAxisSize: MainAxisSize.min,
+											mainAxisAlignment: isDetailPaneForSameBoard ? MainAxisAlignment.start : MainAxisAlignment.center,
+											mainAxisSize: isDetailPaneForSameBoard ? MainAxisSize.max : MainAxisSize.min,
 											children: [
 												if (persistentState.incognito) const Padding(
 													padding: EdgeInsets.only(right: 6),
 													child: Icon(CupertinoIcons.eyeglasses)
 												),
-												if (ImageboardRegistry.instance.count > 1) Padding(
+												if (ImageboardRegistry.instance.count > 1 && !isDetailPaneForSameBoard) Padding(
 													padding: const EdgeInsets.only(right: 6),
 													child: ImageboardIcon(
 														boardName: widget.thread.board
