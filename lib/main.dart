@@ -370,6 +370,7 @@ class _ChanAppState extends State<ChanApp> {
 	@override
 	void initState() {
 		super.initState();
+		SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 		_lastSites = Map.from(JsonCache.instance.sites.value ?? defaultSites);
 		_lastSiteKeys = Set.from(Settings.instance.settings.contentSettings.siteKeys);
 		ImageboardRegistry.instance.addListener(_onImageboardRegistryUpdate);
@@ -438,7 +439,6 @@ class _ChanAppState extends State<ChanApp> {
 
 	@override
 	Widget build(BuildContext context) {
-		SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 		SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
 			systemNavigationBarColor: Colors.transparent,
 			systemNavigationBarDividerColor: Colors.transparent,
