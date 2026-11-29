@@ -405,6 +405,7 @@ class SiteReddit extends ImageboardSite {
 
 	static const _kDeleted = '[deleted]';
 	static const _kRemoved = '[removed]';
+	static const _kRemovedByModerator = '[ Removed by moderator ]';
 	static const _kCleaned = 'Edit: Comment has been cleaned';
 
 	static String toRedditId(int id) {
@@ -1288,6 +1289,8 @@ class SiteReddit extends ImageboardSite {
 			_ => null
 		};
 		final textIsDeleted = text == _kRemoved || text == _kDeleted || (edited != null && text == _kCleaned);
+		final title = unescape.convert(data['title'] as String).trim().nonEmptyOrNull;
+		final titleIsDeleted = title == _kRemovedByModerator;
 		final asPost = Post(
 			board: data['subreddit'] as String,
 			name: authorIsDeleted ? '' : author,
@@ -1298,14 +1301,14 @@ class SiteReddit extends ImageboardSite {
 			id: id,
 			text: textIsDeleted ? '' : text,
 			spanFormat: PostSpanFormat.reddit,
-			isDeleted: authorIsDeleted || textIsDeleted,
+			isDeleted: authorIsDeleted || textIsDeleted || titleIsDeleted,
 			attachments_: data['is_self'] == true ? [] : attachments,
 			upvotes: (data['score_hidden'] == true || data['hide_score'] == true) ? null : data['score'] as int?,
 			capcode: data['distinguished'] as String?
 		);
 		return Thread(
 			board: data['subreddit'] as String,
-			title: unescape.convert(data['title'] as String).trim().nonEmptyOrNull,
+			title: title,
 			isSticky: data['stickied'] as bool,
 			time: asPost.time,
 			posts_: [asPost],
