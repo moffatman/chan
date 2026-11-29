@@ -452,9 +452,14 @@ abstract class _MultiMasterDetailPageState<S extends _MultiMasterDetailPage> ext
 									key: _masterPaneKeys.putIfAbsent(entry.key, () => GlobalKey(debugLabel: '${widget.id} _masterPaneKeys[${entry.key}]')),
 									child: AnimatedBuilder(
 										animation: _tabController,
-										builder: (context, child) => entry.key == _tabController.index ? child! : PrimaryScrollController.none(
-											child: child!
-										),
+										builder: (context, child) {
+											final controller = entry.key == _tabController.index ? PrimaryScrollController.maybeOf(context) : null;
+											// Keep the wrapper in both branches to preserve child state.
+											return controller == null ? PrimaryScrollController.none(child: child!) : PrimaryScrollController(
+												controller: controller,
+												child: child!
+											);
+										},
 										child: Builder(
 											builder: (context) => entry.value.buildMaster(context, () => _onNewValue(entry.value), !onePane)
 										)
