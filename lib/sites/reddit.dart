@@ -470,8 +470,9 @@ class SiteReddit extends ImageboardSite {
 					else if (node.localName == 'em') {
 						yield PostItalicSpan(PostTextSpan(node.text));
 					}
-					else if (node.localName == 'h1' || node.localName == 'h2' || node.localName == 'h3') {
+					else if (node.localName == 'h1' || node.localName == 'h2' || node.localName == 'h3' || node.localName == 'h4' || node.localName == 'h5') {
 						yield PostBoldSpan(PostTextSpan(node.text));
+						addLinebreakBefore = true;
 					}
 					else if (node.localName == 'a') {
 						String? href = node.attributes['href'];
