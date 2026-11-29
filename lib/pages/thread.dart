@@ -1006,6 +1006,17 @@ class ThreadPageState extends State<ThreadPage> {
 				postId: item.item.id
 			));
 		}).toList();
+		if (initialAttachment != null && useTree && !attachments.contains(initialAttachment)) {
+			final tapped = initialAttachment;
+			final index = attachments.indexWhere((attachment) =>
+				attachment.imageboard.key == tapped.imageboard.key &&
+				attachment.postId == tapped.postId && attachment.attachment.id == tapped.attachment.id);
+			if (index != -1) {
+				// A synthetic parent has a different ancestry from the original.
+				// Keep the attachment's position but use the tapped thumbnail's Hero tag.
+				attachments[index] = tapped;
+			}
+		}
 		if (!attachments.contains(initialAttachment)) {
 			final hiddenAttachments = _listController.state?.filteredValues.expand((item) => item.item.attachments.map((a) => TaggedAttachment(
 				attachment: a,
