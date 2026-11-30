@@ -1311,6 +1311,7 @@ class SiteReddit extends ImageboardSite {
 			board: data['subreddit'] as String,
 			title: title,
 			isSticky: data['stickied'] as bool,
+			isLocked: data['locked'] == true,
 			time: asPost.time,
 			posts_: [asPost],
 			attachments: asPost.attachments_,
