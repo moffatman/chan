@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:chan/models/board.dart';
-import 'package:chan/models/parent_and_child.dart';
 import 'package:chan/models/thread.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/notifications.dart';
@@ -319,8 +318,8 @@ class ThreadWatcher extends ChangeNotifier {
 					final lastIncompletePageParentId = oldThread.posts_.tryLast?.parentId;
 					if (lastIncompletePageParentId != null && lastIncompletePageParentId.isNegative) {
 						final newChildren = await site.getStubPosts(
-							oldThread.identifier,
-							[ParentAndChildIdentifier.same(lastIncompletePageParentId)],
+							oldThread,
+							[lastIncompletePageParentId],
 							priority: priority,
 							cancelToken: cancelToken
 						);
@@ -329,13 +328,12 @@ class ThreadWatcher extends ChangeNotifier {
 								post.id: post
 						};
 						bool needToSave = false;
-						final treeSplitId = threadState.treeSplitId;
 						for (final p in newChildren) {
-							if (oldPosts[p.id]?.isStub != p.isStub && !threadState.youIds.contains(p.id)) {
-								if (treeSplitId != null && p.id <= treeSplitId) {
-									needToSave |= threadState.upgradedStubPostIds.data.add(p.id);
+							if (!p.isStub && oldPosts[p.id]?.isStub != false) {
+								needToSave |= threadState.recordTreeLateArrival(p.id);
+								if (!threadState.youIds.contains(p.id)) {
+									needToSave |= threadState.unseenPostIds.data.add(p.id);
 								}
-								needToSave |= threadState.unseenPostIds.data.add(p.id);
 							}
 							else if (oldPosts[p.id]?.edited != p.edited) {
 								needToSave |= threadState.unseenPostIds.data.add(p.id);
@@ -402,7 +400,8 @@ class ThreadWatcher extends ChangeNotifier {
 				newThread = await site.getThreadFromArchive(
 					threadState.identifier,
 					priority: priority,
-					cancelToken: cancelToken
+					cancelToken: cancelToken,
+					isArchived: true
 				);
 			}
 			on ThreadNotFoundException {

@@ -1,18 +1,19 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:chan/models/parent_and_child.dart';
 import 'package:chan/services/filtering.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/report_bug.dart';
 import 'package:chan/services/screen_size_hacks.dart';
 import 'package:chan/services/settings.dart';
 import 'package:chan/services/theme.dart';
+import 'package:chan/services/tree_batches.dart';
 import 'package:chan/services/util.dart';
 import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/default_gesture_detector.dart';
 import 'package:chan/widgets/sliver_staggered_grid.dart';
+import 'package:chan/widgets/soft_height_cap.dart';
 import 'package:chan/widgets/timed_rebuilder.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:dio/dio.dart';
@@ -25,6 +26,7 @@ import 'package:provider/provider.dart';
 import 'package:weak_map/weak_map.dart';
 
 const double _overscrollTriggerThreshold = 100;
+const double _bottomLockTolerance = 50;
 const _treeAnimationDuration = Duration(milliseconds: 250);
 
 class ItemNotFoundException implements Exception {
@@ -335,16 +337,20 @@ class RefreshableListItem<T extends Object> {
 	T item;
 	RefreshableListItemOptions options;
 	final bool representsUnknownStubChildren;
-	final List<ParentAndChildIdentifier> representsKnownStubChildren;
+	final List<int> representsKnownStubChildren;
 	final List<int> representsUnloadedPages;
-	final bool highlighted;
+	final HighlightColor? highlighted;
 	final bool pinned;
 	bool filterCollapsed;
 	final String? filterReason;
 	final int id;
 	final List<int> parentIds;
+	/// The first root ID identifies a synthetic parent group, which may have
+	/// several sibling roots. Null for ordinary rows.
+	final int? isSyntheticParentOfId;
 	final Set<int> treeDescendantIds;
 	final int? _depth;
+	final int? _colorDepth;
 	final _RefreshableTreeItemsCacheKey _key;
 	final RefreshableListState _state;
 
@@ -352,32 +358,36 @@ class RefreshableListItem<T extends Object> {
 		required this.item,
 		required this.options,
 		required RefreshableListState state,
-		this.highlighted = false,
+		this.highlighted,
 		this.pinned = false,
 		this.filterCollapsed = false,
 		this.filterReason,
 		required this.id,
 		this.parentIds = const [],
+		this.isSyntheticParentOfId,
 		Set<int>? treeDescendantIds,
 		this.representsUnknownStubChildren = false,
 		this.representsKnownStubChildren = const [],
 		this.representsUnloadedPages = const [],
-		int? depth
+		int? depth,
+		int? colorDepth
 	}) : treeDescendantIds = treeDescendantIds ?? {},
 	     _depth = depth,
-			 _key = state._internHashKey(_RefreshableTreeItemsCacheKey(parentIds, id, representsUnknownStubChildren || representsKnownStubChildren.isNotEmpty)),
+			 _colorDepth = colorDepth,
+			 _key = state._internHashKey(_RefreshableTreeItemsCacheKey(parentIds, id, representsUnknownStubChildren || representsKnownStubChildren.isNotEmpty, isSyntheticParentOfId)),
 			 _state = state;
 
 	@override
 	String toString({bool long = false}) => 'RefreshableListItem<$T>(${[
 		id.toString(),
+		if (isSyntheticParentOfId != null) 'parent preview for $isSyntheticParentOfId',
 		if (representsStubChildren) 'representsStubs: ${representsUnknownStubChildren ? '<unknown>' : representsKnownStubChildren.length > 1 ? representsKnownStubChildren : '<known(${representsKnownStubChildren.length})>'}',
 		if (representsUnloadedPages.isNotEmpty) 'representsUnloadedPages: $representsUnloadedPages',
 		if (treeDescendantIds.isNotEmpty) 'treeDescendantIds: $treeDescendantIds)',
 		if (long) ...[
 			'item: $item',
 			if (representsUnloadedPages.isNotEmpty) 'representsUnloadedPages: $representsUnloadedPages',
-			if (highlighted) 'highlighted',
+			if (highlighted != null) 'highlighted: $highlighted',
 			if (pinned) 'pinned',
 			if (filterCollapsed) 'filterCollapsed',
 			if (filterReason != null) 'filterReason: $filterReason',
@@ -394,6 +404,7 @@ class RefreshableListItem<T extends Object> {
 		(other.item == item) &&
 		(other.options == options) &&
 		(other.id == id) &&
+		(other.isSyntheticParentOfId == isSyntheticParentOfId) &&
 		(other.representsUnknownStubChildren == representsUnknownStubChildren) &&
 		listEquals(other.representsKnownStubChildren, representsKnownStubChildren) &&
 		listEquals(other.representsUnloadedPages, representsUnloadedPages) &&
@@ -404,20 +415,23 @@ class RefreshableListItem<T extends Object> {
 		listEquals(other.parentIds, parentIds) &&
 		setEquals(other.treeDescendantIds, treeDescendantIds) &&
 		(other._depth == _depth) &&
+		(other._colorDepth == _colorDepth) &&
 		(other._state == _state);
 
 	@override
-	int get hashCode => Object.hash(item, options, representsUnknownStubChildren, representsKnownStubChildren.length, representsUnloadedPages.length, highlighted, pinned, filterCollapsed, filterReason, parentIds.length, treeDescendantIds.length, _depth, _state);
+	int get hashCode => Object.hash(item, options, representsUnknownStubChildren, representsKnownStubChildren.length, representsUnloadedPages.length, highlighted, pinned, filterCollapsed, filterReason, parentIds.length, treeDescendantIds.length, _depth, _colorDepth, _state, isSyntheticParentOfId);
 
 	RefreshableListItem<T> copyWith({
 		List<int>? parentIds,
 		bool? representsUnknownStubChildren,
-		List<ParentAndChildIdentifier>? representsKnownStubChildren,
+		List<int>? representsKnownStubChildren,
 		int? depth,
+		int? colorDepth,
 	}) => RefreshableListItem(
 		item: item,
 		options: options,
 		id: id,
+		isSyntheticParentOfId: isSyntheticParentOfId,
 		highlighted: highlighted,
 		pinned: pinned,
 		filterCollapsed: filterCollapsed,
@@ -428,8 +442,18 @@ class RefreshableListItem<T extends Object> {
 		representsKnownStubChildren: representsKnownStubChildren ?? this.representsKnownStubChildren,
 		representsUnloadedPages: representsUnloadedPages,
 		depth: depth,
+		colorDepth: colorDepth ?? _colorDepth,
 		state: _state
 	);
+
+	RefreshableListItem? get _syntheticParent {
+		if (parentIds.isEmpty) return null;
+		final parent = _state._refreshableTreeItems.syntheticParents[parentIds.length == 1 ? id : parentIds[1]];
+		return parent?.id == parentIds.first ? parent : null;
+	}
+
+	/// Keeps a detached subtree's colors aligned with its original ancestry.
+	int get colorDepth => _colorDepth ?? depth + (_syntheticParent?.colorDepth ?? 0);
 
 	int get depth {
 		if (_depth != null) {
@@ -468,7 +492,7 @@ class RefreshableTreeAdapter<T extends Object> {
 	final int Function(T item) getId;
 	final Iterable<int> Function(T item) getParentIds;
 	final bool Function(T item) getHasOmittedReplies;
-	final Future<List<T>> Function(List<T> currentList, List<ParentAndChildIdentifier> stubIds, CancelToken? cancelToken) updateWithStubItems;
+	final Future<List<T>> Function(List<T> currentList, List<int> stubIds, CancelToken? cancelToken) updateWithStubItems;
 	final Widget Function(Widget, List<int>) wrapTreeChild;
 	final int opId;
 	final double Function(T item, List<int> parentIds, double width)? estimateHeight;
@@ -483,9 +507,9 @@ class RefreshableTreeAdapter<T extends Object> {
 	final List<List<int>>? initialCollapsedItems;
 	final Map<int, int>? initialPrimarySubtreeParents;
 	final void Function(List<List<int>>, Map<int, int>)? onCollapsedItemsChanged;
-	final int? initialTreeSplitId;
-	final void Function(int, Set<int>)? onTreeSplitIdChanged;
-	final Set<int>? initialUpgradedStubPostIds;
+	final List<int> initialTreeBatchBoundaries;
+	final void Function(List<int>, List<Set<int>>)? onTreeBatchBoundariesChanged;
+	final Iterable<Set<int>> Function()? getTreeBatchOverrides;
 
 	const RefreshableTreeAdapter({
 		required this.getId,
@@ -505,9 +529,9 @@ class RefreshableTreeAdapter<T extends Object> {
 		this.initialCollapsedItems,
 		this.initialPrimarySubtreeParents,
 		this.onCollapsedItemsChanged,
-		this.initialTreeSplitId,
-		this.onTreeSplitIdChanged,
-		this.initialUpgradedStubPostIds,
+		this.initialTreeBatchBoundaries = const [],
+		this.onTreeBatchBoundariesChanged,
+		this.getTreeBatchOverrides,
 		this.filter
 	});
 }
@@ -517,6 +541,8 @@ enum TreeItemCollapseType {
 	childCollapsed,
 	mutuallyCollapsed,
 	mutuallyChildCollapsed,
+	parentPreview,
+	parentOfDetachedSubtree,
 	topLevelCollapsed,
 	newInsertCollapsed,
 	parentOfNewInsert;
@@ -559,24 +585,28 @@ class _RefreshableTreeItemsCacheKey {
 	final List<int> parentIds;
 	final int thisId;
 	final bool representsStubChildren;
+	final int? isSyntheticParentOfId;
 
-	_RefreshableTreeItemsCacheKey(this.parentIds, this.thisId, this.representsStubChildren);
+	_RefreshableTreeItemsCacheKey(this.parentIds, this.thisId, this.representsStubChildren, [this.isSyntheticParentOfId]);
 
 	@override
 	bool operator ==(Object other) =>
 		identical(this, other) ||
 		other is _RefreshableTreeItemsCacheKey &&
 		other.thisId == thisId &&
+		other.isSyntheticParentOfId == isSyntheticParentOfId &&
 		listEquals(other.parentIds, parentIds) &&
 		other.representsStubChildren == representsStubChildren;
 	
 	@override
-	int get hashCode => Object.hash(thisId, Object.hashAll(parentIds), representsStubChildren);
+	int get hashCode => Object.hash(thisId, Object.hashAll(parentIds), representsStubChildren, isSyntheticParentOfId);
 
 	@override
-	String toString() => '_RefreshableTreeItemsCacheKey(thisId: $thisId, parentIds: $parentIds, representsStubChildren: $representsStubChildren)';
+	String toString() => '_RefreshableTreeItemsCacheKey(thisId: $thisId, parentIds: $parentIds, representsStubChildren: $representsStubChildren, isSyntheticParentOfId: $isSyntheticParentOfId)';
 
 	bool isDirectParentOf(_RefreshableTreeItemsCacheKey child) {
+		// Synthetic groups use syntheticParents to associate all their roots.
+		if (isSyntheticParentOfId != null || child.isSyntheticParentOfId != null) return false;
 		if (parentIds.length + 1 != child.parentIds.length) {
 			return false;
 		}
@@ -589,10 +619,11 @@ class _RefreshableTreeItemsCacheKey {
 	}
 
 	bool isPeerOf(_RefreshableTreeItemsCacheKey other) {
-		return thisId == other.thisId && listEquals(other.parentIds, parentIds);
+		return thisId == other.thisId && isSyntheticParentOfId == other.isSyntheticParentOfId && listEquals(other.parentIds, parentIds);
 	}
 
 	bool isDescendantOf(_RefreshableTreeItemsCacheKey ancestor) {
+		if (isSyntheticParentOfId != null || ancestor.isSyntheticParentOfId != null) return false;
 		if (parentIds.length < (ancestor.parentIds.length + 1)) {
 			return false;
 		}
@@ -620,10 +651,13 @@ class _DummyStatus {
 	String toString() => '_DummyStatus($type, $height)';
 }
 
-class _RefreshableTreeItems<T extends Object> extends ChangeNotifier {
+class _RefreshableTreeItems<T extends Object> extends EasyListenable {
 	final List<List<int>> manuallyCollapsedItems;
 	final Map<int, int> defaultPrimarySubtreeParents = {};
 	final Map<int, int> primarySubtreeParents;
+	// Absent: initial capped preview. True: full subtree. False: collapsed row.
+	final Map<int, bool> syntheticParentExpansion = {};
+	final Map<int, RefreshableListItem<T>> syntheticParents = {};
 	final Map<List<int>, CancelToken> loadingOmittedItems = {};
 	final Map<_RefreshableTreeItemsCacheKey, TreeItemCollapseType?> _cache = Map.identity();
 	final Map<_RefreshableTreeItemsCacheKey, _DummyStatus> _dummyCache = Map.identity();
@@ -641,18 +675,49 @@ class _RefreshableTreeItems<T extends Object> extends ChangeNotifier {
 		required this.state
 	});
 
+	Iterable<int> detachedChildIds(int parentId) sync* {
+		final pending = [parentId];
+		final visited = {parentId};
+		for (int i = 0; i < pending.length; i++) {
+			for (final entry in syntheticParents.entries) {
+				final parent = entry.value;
+				if (entry.key != parent.isSyntheticParentOfId || parent.id != pending[i]) continue;
+				for (final id in parent.treeDescendantIds) {
+					if (!visited.add(id)) continue;
+					pending.add(id);
+					yield id;
+				}
+			}
+		}
+	}
+
 	TreeItemCollapseType? isItemHidden(RefreshableListItem<T> item) {
 		final key = item._key;
 		return _cache.putIfAbsent(key, () {
+			if (item.isSyntheticParentOfId != null) {
+				return switch (syntheticParentExpansion[item.isSyntheticParentOfId]) {
+					null => TreeItemCollapseType.parentPreview,
+					true => null,
+					false => TreeItemCollapseType.collapsed
+				};
+			}
+			final parent = item._syntheticParent;
+			final hasSyntheticParent = parent != null;
+			if (parent != null) {
+				if (syntheticParentExpansion[parent.isSyntheticParentOfId] == false) {
+					return TreeItemCollapseType.childCollapsed;
+				}
+			}
 			// Need to check all parent prefixes
 			for (int d = 0; d < key.parentIds.length; d++) {
+				if (d == 0 && hasSyntheticParent) continue;
 				final primaryParent = primarySubtreeParents[key.parentIds[d]] ?? defaultPrimarySubtreeParents[key.parentIds[d]];
 				final theParentId = d == 0 ? -1 : key.parentIds[d - 1];
 				if (primaryParent != null && primaryParent != theParentId) {
 					return TreeItemCollapseType.mutuallyChildCollapsed;
 				}
 			}
-			if (key.parentIds.isNotEmpty) {
+			if (key.parentIds.isNotEmpty && !hasSyntheticParent) {
 				if (state._automaticallyCollapsedTopLevelItems.contains(item._firstEffectiveParentId)) {
 					return TreeItemCollapseType.childCollapsed;
 				}
@@ -693,6 +758,8 @@ class _RefreshableTreeItems<T extends Object> extends ChangeNotifier {
 			}
 			// By iterating reversed it will properly handle collapses within collapses
 			for (final collapsed in manuallyCollapsedItems.reversed.followedBy(state._automaticallyCollapsedItems)) {
+				// Collapsing the original parent does not collapse its context copies.
+				if (hasSyntheticParent && collapsed.length == 1 && collapsed.first == key.parentIds.first) continue;
 				if (collapsed.length > key.parentIds.length + 1) {
 					continue;
 				}
@@ -760,6 +827,9 @@ class _RefreshableTreeItems<T extends Object> extends ChangeNotifier {
 						return TreeItemCollapseType.parentOfNewInsert;
 					}
 				}
+			}
+			if (!key.representsStubChildren && detachedChildIds(item.id).isNotEmpty) {
+				return TreeItemCollapseType.parentOfDetachedSubtree;
 			}
 			return null;
 		});
@@ -1100,12 +1170,31 @@ class RefreshableListItemOptions {
 	final bool hideThumbnails;
 	final RegExp? queryPattern;
 	final bool inFilterFooter;
+	/// Number of direct, loaded children in this occurrence of the assembled tree.
+	/// Null outside tree mode; zero when this occurrence has no children.
+	final int? knownTreeChildCount;
+	final (Pattern, Color)? highlightPattern;
 
 	const RefreshableListItemOptions({
 		this.hideThumbnails = false,
 		this.queryPattern,
-		this.inFilterFooter = false
+		this.inFilterFooter = false,
+		this.knownTreeChildCount,
+		this.highlightPattern
 	});
+
+	RefreshableListItemOptions copyWith({int? knownTreeChildCount}) => RefreshableListItemOptions(
+		hideThumbnails: hideThumbnails,
+		queryPattern: queryPattern,
+		inFilterFooter: inFilterFooter,
+		knownTreeChildCount: knownTreeChildCount ?? this.knownTreeChildCount,
+		highlightPattern: highlightPattern
+	);
+
+	List<(Pattern, Color)> get highlightPatterns => [
+		if (queryPattern case final queryPattern?) (queryPattern, Colors.yellow),
+		if (highlightPattern case final highlightPattern?) highlightPattern
+	];
 
 	@override
 	bool operator == (Object other) =>
@@ -1113,13 +1202,15 @@ class RefreshableListItemOptions {
 		other is RefreshableListItemOptions &&
 		other.hideThumbnails == hideThumbnails &&
 		other.queryPattern == queryPattern &&
-		other.inFilterFooter == inFilterFooter;
+		other.inFilterFooter == inFilterFooter &&
+		other.knownTreeChildCount == knownTreeChildCount &&
+		other.highlightPattern == highlightPattern;
 	
 	@override
-	int get hashCode => Object.hash(hideThumbnails, queryPattern, inFilterFooter);
+	int get hashCode => Object.hash(hideThumbnails, queryPattern, inFilterFooter, knownTreeChildCount, highlightPattern);
 
 	@override
-	String toString() => 'RefreshableListItemOptions(hideThumbnails: $hideThumbnails, queryPattern: $queryPattern, inFilterFooter: $inFilterFooter)';
+	String toString() => 'RefreshableListItemOptions(hideThumbnails: $hideThumbnails, queryPattern: $queryPattern, inFilterFooter: $inFilterFooter, knownTreeChildCount: $knownTreeChildCount, highlightPattern: $highlightPattern)';
 }
 
 class RefreshableList<T extends Object> extends StatefulWidget {
@@ -1129,11 +1220,15 @@ class RefreshableList<T extends Object> extends StatefulWidget {
 		required T? value,
 		required Set<int> collapsedChildIds,
 		required bool loading,
-		required double? peekContentHeight,
-		required List<ParentAndChildIdentifier>? stubChildIds,
-		required bool alreadyDim
+		required bool showBody,
+		required List<int>? stubChildIds,
+		required bool dim,
+		required bool showChildCount
 	})? collapsedItemBuilder;
 	final List<T>? initialList;
+	/// When the initial data was fetched. Skip the initial refresh while it is
+	/// within the auto-update interval, or five minutes if auto-update is off.
+	final DateTime? initialListTime;
 	final Future<List<T>?> Function(RefreshableListUpdateOptions options) listUpdater;
 	final Future<List<T>> Function(T after, CancelToken cancelToken)? listExtender;
 	final String id;
@@ -1170,6 +1265,7 @@ class RefreshableList<T extends Object> extends StatefulWidget {
 	final bool useFiltersFromContext;
 	final bool useAllDummies;
 	final Widget? injectBelowScrollbar;
+	final VoidCallback? onUpdateHapticFeedback;
 
 	const RefreshableList({
 		required this.itemBuilder,
@@ -1182,6 +1278,7 @@ class RefreshableList<T extends Object> extends StatefulWidget {
 		this.autoUpdateDuration,
 		this.remedies = const {},
 		this.initialList,
+		this.initialListTime,
 		this.disableUpdates = false,
 		this.disableBottomUpdates = false,
 		this.gridDelegate,
@@ -1211,6 +1308,7 @@ class RefreshableList<T extends Object> extends StatefulWidget {
 		this.useFiltersFromContext = true,
 		this.useAllDummies = false,
 		this.injectBelowScrollbar,
+		this.onUpdateHapticFeedback,
 		Key? key
 	}) : super(key: key);
 
@@ -1253,8 +1351,10 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 	int forceRebuildId = 0;
 	Timer? _trailingUpdateAnimationTimer;
 	bool _treeBuildingFailed = false;
-	int? _treeSplitId;
-	Set<int> _upgradedStubPostIds = {};
+	List<int> _treeBatchBoundaries = [];
+	List<Set<int>> _treeBatchOverrides = [<int>{}];
+	bool _hasRecordedTreeExposure = false;
+	int _lastExposedTreeIndex = -1;
 	bool _needToTransitionNewlyInsertedItems = false;
 	({
 		Map<int, int> treeRootIndexLookup,
@@ -1291,8 +1391,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			_sortList();
 		}
 		if (!widget.disableUpdates) {
-			update(hapticFeedback: true);
-			resetTimer();
+			_startInitialUpdate(hapticFeedback: true);
 		}
 		_refreshableTreeItems = _RefreshableTreeItems<T>(
 			manuallyCollapsedItems: widget.treeAdapter?.initialCollapsedItems?.toList() ?? [],
@@ -1300,8 +1399,9 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			state: this
 		);
 		widget.updateAnimation?.addListener(_onUpdateAnimation);
-		_treeSplitId = widget.treeAdapter?.initialTreeSplitId;
-		_upgradedStubPostIds = widget.treeAdapter?.initialUpgradedStubPostIds?.toSet() ?? {};
+		_treeBatchBoundaries = widget.treeAdapter?.initialTreeBatchBoundaries.toList() ?? [];
+		_treeBatchOverrides = List.generate(_treeBatchBoundaries.length + 1, (_) => <int>{});
+		_syncTreeBatchOverrides(restore: true);
 	}
 
 	@override
@@ -1311,38 +1411,54 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		controller._scrollWaitsEnabled.value = _tickersEnabled;
 	}
 
+	@override
+	void reassemble() {
+		super.reassemble();
+		_lastTree = null;
+		forceRebuildId++;
+	}
+
 	Future<void> _lockSliverForNextRebuild({bool bottomOnly = false, bool lockAtMiddle = false}) async {
 		// This is not supported on flutter master
 		await SchedulerBinding.instance.endOfFrame;
 	}
 
-	/// To be used when we have a whole updated list, it will check for any stub upgrades
-	void _updateList(List<T>? newList, {bool preserveScrollPosition = false}) {
+	Set<int>? _getLoadedItemIds() {
+		final adapter = widget.treeAdapter;
+		if (adapter == null) return null;
+		return originalList?.where((item) => !adapter.getIsStub(item)).map(adapter.getId).toSet();
+	}
+
+	/// Record both missing -> loaded and stub -> loaded arrivals before updating.
+	void _updateList(List<T>? newList, {bool preserveScrollPosition = false, Set<int>? previouslyLoadedIds}) {
+		_recordTreeExposure();
+		_syncTreeBatchOverrides();
 		// At the top, let new content appear instead of anchoring an old row.
 		if (preserveScrollPosition && newList != null && controller.itemsLength > 0 &&
 				(controller.scrollController?.tryPosition?.extentBefore ?? 0) > 0) {
-			_lockSliverForNextRebuild(lockAtMiddle: true);
+			// At the bottom, keep the last body stationary as new items replace
+			// the trailing loading controls. Elsewhere, preserve the reading position.
+			_lockSliverForNextRebuild(lockAtMiddle:
+				(controller.scrollController?.tryPosition?.extentAfter ?? double.infinity) > _bottomLockTolerance);
 		}
-		final oldStubs = <int>{};
-		if (widget.treeAdapter case final treeAdapter?) {
-			for (final item in originalList ?? <T>[]) {
-				if (treeAdapter.getIsStub(item)) {
-					oldStubs.add(treeAdapter.getId(item));
-				}
-			}
-		}
-		originalList = newList;
-		sortedList = originalList?.toList();
-		if (newList != null) {
-			_sortList();
-			if (widget.treeAdapter case final treeAdapter? when oldStubs.isNotEmpty) {
+		if (widget.treeAdapter case final adapter? when newList != null) {
+			final oldIds = previouslyLoadedIds ?? _getLoadedItemIds();
+			if (oldIds != null && _treeBatchBoundaries.isNotEmpty) {
 				for (final item in newList) {
-					final id = treeAdapter.getId(item);
-					if (oldStubs.contains(id) && !treeAdapter.getIsStub(item)) {
-						_upgradedStubPostIds.add(id);
+					final id = adapter.getId(item);
+					if (!adapter.getIsStub(item) && !oldIds.contains(id) && id <= _treeBatchBoundaries.last &&
+							!_treeBatchOverrides.any((batch) => batch.contains(id))) {
+						_treeBatchOverrides[_treeBatchBoundaries.length].add(id);
 					}
 				}
 			}
+			if (_treeBatchBoundaries.isNotEmpty) _saveTreeBatches();
+		}
+		originalList = newList?.toList();
+		_lastTree = null;
+		sortedList = originalList?.toList();
+		if (newList != null) {
+			_sortList();
 		}
 	}
 
@@ -1373,8 +1489,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			originalList = widget.initialList;
 			sortedList = null;
 			error.value = null;
-			_treeSplitId = widget.treeAdapter?.initialTreeSplitId;
-			_upgradedStubPostIds = widget.treeAdapter?.initialUpgradedStubPostIds?.toSet() ?? {};
+			_treeBatchBoundaries = widget.treeAdapter?.initialTreeBatchBoundaries.toList() ?? [];
+			_treeBatchOverrides = List.generate(_treeBatchBoundaries.length + 1, (_) => <int>{});
+			_syncTreeBatchOverrides(restore: true);
+			_hasRecordedTreeExposure = false;
+			_lastExposedTreeIndex = -1;
+			_lastTree = null;
 			lastUpdateTime = null;
 			_automaticallyCollapsedItems.clear();
 			_automaticallyCollapsedTopLevelItems.clear();
@@ -1386,7 +1506,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			);
 			_lastTreeOrder = null;
 			if (!widget.disableUpdates) {
-				update();
+				_startInitialUpdate(hapticFeedback: true);
 			}
 		}
 		else if (oldWidget.disableUpdates != widget.disableUpdates) {
@@ -1397,7 +1517,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				resetTimer();
 			}
 		}
-		else if (
+		if (oldWidget.id == widget.id &&
 			(
 				// Normal non-listUpdater usecase
 				widget.disableUpdates ||
@@ -1407,9 +1527,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				(widget.initialList != null && widget.initialList != originalList)
 			) &&
 			// There is some change in the list
-			!listEquals(oldWidget.initialList, widget.initialList) &&
-			// Not in the middle of an update
-			(updatingNow.value?.id != widget.id)
+			!listEquals(oldWidget.initialList, widget.initialList)
 		) {
 			_updateList(widget.initialList, preserveScrollPosition:
 				widget.useTree == oldWidget.useTree &&
@@ -1421,6 +1539,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		     widget.reverseSort != oldWidget.reverseSort ||
 				 sortedList == null) && originalList != null) {
 			_lastTreeOrder = null; // Resort
+			_lastTree = null;
 			sortedList = originalList!.toList();
 			_sortList();
 		}
@@ -1476,6 +1595,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 
 	Future<void> _onTreeCollapseOrExpand(RefreshableListItem<T> item, bool looseEquality) async {
 		Duration total = Duration.zero;
+		lightHapticFeedback();
 		while (total < _treeAnimationDuration) {
 			const incremental = Duration(milliseconds: 50);
 			await Future.delayed(incremental);
@@ -1488,14 +1608,28 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		}
 	}
 
-	void resetTimer() {
+	void _startInitialUpdate({bool hapticFeedback = false}) {
+		lastUpdateTime = widget.initialList == null ? null : widget.initialListTime;
+		final time = lastUpdateTime;
+		final interval = widget.autoUpdateDuration ?? const Duration(minutes: 5);
+		if (time != null && time.add(interval).isAfter(DateTime.now())) {
+			resetTimer(from: time);
+		}
+		else {
+			update(hapticFeedback: hapticFeedback);
+			resetTimer();
+		}
+	}
+
+	void resetTimer({DateTime? from}) {
 		if (!mounted) {
 			return;
 		}
 		autoUpdateTimer?.cancel();
 		if (widget.autoUpdateDuration != null) {
-			autoUpdateTimer = Timer(widget.autoUpdateDuration!, _autoUpdate);
-			nextUpdateTime = DateTime.now().add(widget.autoUpdateDuration!);
+			final now = DateTime.now();
+			nextUpdateTime = (from ?? now).add(widget.autoUpdateDuration!);
+			autoUpdateTimer = Timer(nextUpdateTime!.difference(now), _autoUpdate);
 		}
 		else {
 			nextUpdateTime = null;
@@ -1504,6 +1638,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 
 	void closeSearch() {
 		_searchFocusNode.unfocus();
+		if (searching) _invalidateSearchLayout();
 		_searchController.clear();
 		setState(() {
 			_lastTreeOrder = null;
@@ -1512,6 +1647,20 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		WidgetsBinding.instance.addPostFrameCallback((timeStamp) {
 			widget.onFilterChanged?.call(null);
 		});
+	}
+
+	void _invalidateSearchLayout() {
+		final scrollController = controller.scrollController;
+		if (controller.currentTargetIndex != null && scrollController != null && scrollController.activityIsDriven) {
+			scrollController.jumpTo(scrollController.position.pixels);
+		}
+		controller.cancelCurrentAnimation();
+		controller._lastLaidOutRange = null;
+		for (final item in controller._items) {
+			item.cachedOffset = null;
+			item.cachedHeight = null;
+		}
+		_refreshableTreeItems._dummyCache.clear();
 	}
 
 	void _focusSearch() {
@@ -1535,26 +1684,29 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 	}
 
 	Future<void> _loadOmittedItems(RefreshableListItem<T> value) async {
+		final contentId = widget.id;
+		final previousList = originalList;
+		final previouslyLoadedIds = _getLoadedItemIds();
+		final stubIds = value.representsUnknownStubChildren
+			? [value.id]
+			: value.representsKnownStubChildren;
 		final cancelToken = CancelToken();
 		_refreshableTreeItems.itemLoadingOmittedItemsStarted(value.parentIds, value.id, cancelToken);
 		try {
 			final newList = await widget.treeAdapter!.updateWithStubItems(
 				originalList!,
-				value.representsUnknownStubChildren
-					? [ParentAndChildIdentifier.same(value.id)]
-					: value.representsKnownStubChildren,
+				stubIds,
 				cancelToken
 			);
 			await controller.waitUntilDoneAutoScrolling(cancelToken: cancelToken);
-			if (!mounted || cancelToken.isCancelled) return;
-			originalList = newList;
-			sortedList = newList.toList();
-			_sortList();
+			if (!mounted || cancelToken.isCancelled || widget.id != contentId) return;
+			_updateList(newList, previouslyLoadedIds: identical(previousList, originalList) ? previouslyLoadedIds : null);
+			_placeLoadedSubtree(newList, previouslyLoadedIds, value.id);
 			setState(() {});
 		}
 		catch (e, st) {
 			if (mounted && !cancelToken.isCancelled) {
-				alertError(context, e, st);
+				alertError(context, e, st, barrierDismissible: true);
 			}
 		}
 		finally {
@@ -1564,29 +1716,150 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 
 	Future<void> _loadPage(RefreshableListItem<T> value, int page) async {
 		assert(page.isNegative);
+		final contentId = widget.id;
+		final previousList = originalList;
+		final previouslyLoadedIds = _getLoadedItemIds();
 		final cancelToken = CancelToken();
 		_refreshableTreeItems.itemLoadingOmittedItemsStarted(value.parentIds, value.id, cancelToken);
 		try {
 			final newList = await widget.treeAdapter!.updateWithStubItems(
 				originalList!,
-				[ParentAndChildIdentifier.same(page)],
+				[page],
 				cancelToken
 			);
 			await controller.waitUntilDoneAutoScrolling(cancelToken: cancelToken);
-			if (!mounted || cancelToken.isCancelled) return;
-			originalList = newList;
-			sortedList = newList.toList();
-			_sortList();
+			if (!mounted || cancelToken.isCancelled || widget.id != contentId) return;
+			_updateList(newList, previouslyLoadedIds: identical(previousList, originalList) ? previouslyLoadedIds : null);
+			_placeLoadedSubtree(newList, previouslyLoadedIds, page);
 			await _lockSliverForNextRebuild(lockAtMiddle: true);
 		}
 		catch (e, st) {
 			if (mounted && !cancelToken.isCancelled) {
-				alertError(context, e, st);
+				alertError(context, e, st, barrierDismissible: true);
 			}
 		}
 		finally {
 			_refreshableTreeItems.itemLoadingOmittedItemsEnded(value);
 		}
+	}
+
+	/// A tap chooses where the fetched subtree belongs. Automatic extension
+	/// bypasses this and continues to use arrival batches.
+	void _placeLoadedSubtree(List<T> newList, Set<int>? previouslyLoadedIds, int loadingParentId) {
+		final adapter = widget.treeAdapter;
+		if (adapter == null || !adapter.newRepliesAreLinear || previouslyLoadedIds == null) return;
+		_syncTreeBatchOverrides();
+		final itemsById = {for (final item in newList) adapter.getId(item): item};
+		final childrenByParent = <int, List<int>>{};
+		for (final item in newList) {
+			if (adapter.getIsStub(item) || adapter.getId(item) == adapter.opId) continue;
+			for (final parentId in adapter.getParentIds(item)) {
+				childrenByParent.putIfAbsent(parentId, () => []).add(adapter.getId(item));
+			}
+		}
+		bool placedAny = false;
+		final visited = <int>{};
+		final pending = [loadingParentId];
+		for (int i = 0; i < pending.length; i++) {
+			final id = pending[i];
+			if (!visited.add(id)) continue;
+			final item = itemsById[id];
+			if (item == null || adapter.getIsStub(item)) continue;
+			// Walk through existing bodies too: a response can fill holes below
+			// them, or include siblings that were not among the requested IDs.
+			pending.addAll(childrenByParent[id] ?? []);
+			if (id == adapter.opId || previouslyLoadedIds.contains(id)) continue;
+			final parentId = adapter.getParentIds(item).tryFirstWhere((parentId) => parentId != id &&
+				(id == loadingParentId || visited.contains(parentId)) &&
+				itemsById[parentId] != null && !adapter.getIsStub(itemsById[parentId]!));
+			if (parentId == null) continue;
+			final batch = parentId == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, parentId);
+			_moveToTreeBatch(id, batch);
+			placedAny = true;
+		}
+		if (!placedAny) return;
+		_lastTree = null;
+		_saveTreeBatches();
+	}
+
+	void _moveToTreeBatch(int id, int batch) {
+		for (final ids in _treeBatchOverrides) {
+			ids.remove(id);
+		}
+		_treeBatchOverrides[batch].add(id);
+	}
+
+	/// Open-batch arrivals may join an earlier parent if every new placement
+	/// remains below the furthest row reached, regardless of who fetched them.
+	bool _placeUnexposedTreeReplies(Iterable<T> accepted) {
+		final adapter = widget.treeAdapter;
+		// Paged trees do not preserve child order, so joining a batch there
+		// would not guarantee insertion after the parent's existing descendants.
+		if (!useTree || adapter == null || !adapter.newRepliesAreLinear || adapter.isPaged ||
+				controller.currentTargetIndex != null || _lastTreeOrder == null ||
+				_lastExposedTreeIndex < 0 || _treeBatchBoundaries.isEmpty) {
+			return false;
+		}
+		final openBatch = _treeBatchBoundaries.length;
+		final rows = controller.items.toList();
+		final items = {for (final item in accepted) if (!adapter.getIsStub(item)) adapter.getId(item): item};
+		final protectedIds = {
+			for (final row in rows.take(_lastExposedTreeIndex + 1))
+				if (row.isSyntheticParentOfId != null) ...row.treeDescendantIds
+				else if (!row.representsStubChildren) row.id
+		};
+		// Moving a newly loaded parent can also move an existing reply that
+		// used to have no copy under that parent.
+		final parentsOfProtectedRows = {
+			for (final id in protectedIds)
+				if (items[id] case final item?) ...adapter.getParentIds(item)
+		};
+		final safeParents = <int, bool>{};
+		final placed = <int>{};
+		bool changed = false;
+		bool placedAny;
+		do {
+			placedAny = false;
+			for (final entry in items.entries) {
+				final id = entry.key;
+				if (id == adapter.opId || protectedIds.contains(id) || parentsOfProtectedRows.contains(id) ||
+						treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, id) != openBatch) {
+					continue;
+				}
+				// The builder can attach to additional parents across batch boundaries.
+				// Only move replies with one parent until placement uses the same check.
+				final parent = adapter.getParentIds(entry.value).where((parent) => parent != id).toSet().trySingle;
+				if (parent == null || !items.containsKey(parent)) continue;
+				final destination = parent == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, parent);
+				if (destination == openBatch) continue;
+				final safe = placed.contains(parent) || safeParents.putIfAbsent(parent, () {
+					// OP replies shown as roots append after the destination batch.
+					if (parent == adapter.opId && adapter.repliesToOPAreTopLevel) {
+						return rows.lastIndexWhere((row) => treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, row.id) == destination) >= _lastExposedTreeIndex;
+					}
+					bool foundParent = false;
+					for (int i = 0; i < rows.length; i++) {
+						final row = rows[i];
+						if (row.id != parent || row.isSyntheticParentOfId != null || row.representsStubChildren) continue;
+						foundParent = true;
+						final ancestors = row.parentIds;
+						for (int j = i + 1; j <= _lastExposedTreeIndex; j++) {
+							final ancestry = rows[j].parentIds;
+							if (ancestry.length <= ancestors.length || ancestry[ancestors.length] != parent ||
+									!listEquals(ancestry.sublist(0, ancestors.length), ancestors)) {
+								return false;
+							}
+						}
+					}
+					return foundParent;
+				});
+				if (!safe) continue;
+				_moveToTreeBatch(id, destination);
+				placed.add(id);
+				placedAny = changed = true;
+			}
+		} while (placedAny);
+		return changed;
 	}
 
 	void _onUpdateAnimation() {
@@ -1614,13 +1887,103 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		}
 	}
 
+	void _saveTreeBatches() {
+		widget.treeAdapter?.onTreeBatchBoundariesChanged?.call(_treeBatchBoundaries.toList(), copyTreeBatchOverrides(_treeBatchOverrides));
+	}
+
+	void _syncTreeBatchOverrides({bool restore = false}) {
+		final batches = widget.treeAdapter?.getTreeBatchOverrides?.call().toList();
+		if (batches == null || batches.isEmpty) return;
+		if (restore && batches.length == _treeBatchOverrides.length) {
+			final restored = <int>{};
+			for (int i = 0; i < batches.length; i++) {
+				_treeBatchOverrides[i].addAll(batches[i].where(restored.add));
+			}
+			return;
+		}
+		// Another view can have different boundaries even with the same batch count.
+		// Import pending arrivals and let this list choose their destination.
+		Set<int>? acceptedIds;
+		for (final id in batches.last) {
+			if (_treeBatchOverrides.any((batch) => batch.contains(id))) continue;
+			acceptedIds ??= _getLoadedItemIds() ?? {};
+			if (!acceptedIds.contains(id)) _treeBatchOverrides.last.add(id);
+		}
+	}
+
+	/// Only a laid-out, exposed batch is sealed. Fetching and building do not seal it.
+	void _recordTreeExposure() {
+		final adapter = widget.treeAdapter;
+		if (!mounted || !useTree || adapter == null || !adapter.newRepliesAreLinear ||
+				!_tickersEnabled || widget.useAllDummies || _lastTree == null ||
+				WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+				controller.currentTargetIndex != null) {
+			return;
+		}
+		final first = controller.firstVisibleIndex;
+		final last = controller.lastVisibleIndex;
+		if (first < 0 || last < first) return;
+		_lastExposedTreeIndex = max(_lastExposedTreeIndex, last);
+		int? exposedBatch;
+		for (int i = first; i <= last; i++) {
+			final built = controller._items[i];
+			final item = built.item;
+			if (!built.hasGoodState || item.isSyntheticParentOfId != null || item.representsStubChildren || adapter.getIsStub(item.item) ||
+					_refreshableTreeItems.isItemHidden(item).isHidden) {
+				continue;
+			}
+			final batch = item.id == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, item.id);
+			exposedBatch = max(exposedBatch ?? 0, batch);
+		}
+		if (exposedBatch == null) return;
+		_syncTreeBatchOverrides();
+		final previousCount = _treeBatchBoundaries.length;
+		final keep = min(exposedBatch + 1, previousCount);
+		bool changed = false;
+		if (!_hasRecordedTreeExposure && keep < previousCount) {
+			// Previously persisted fetch batches below the restored viewport are
+			// one unentered tail. Earlier destination assignments stay unchanged.
+			final tail = _treeBatchOverrides.skip(keep).expand((ids) => ids).toSet();
+			_treeBatchOverrides = [..._treeBatchOverrides.take(keep), tail];
+			_treeBatchBoundaries.removeRange(keep, previousCount);
+			changed = true;
+		}
+		if (!_hasRecordedTreeExposure) {
+			changed |= _placeUnexposedTreeReplies(originalList ?? <T>[]);
+			_hasRecordedTreeExposure = true;
+		}
+		if (exposedBatch == previousCount) {
+			final acceptedIds = _getLoadedItemIds() ?? <int>{};
+			// Known placeholders already have loading controls. Including their
+			// IDs keeps those controls old; their bodies still need promotions.
+			final watermark = (originalList ?? <T>[]).fold<int>(_treeBatchBoundaries.tryLast ?? 0,
+				(m, item) => max(m, adapter.getId(item)));
+			// Watcher additions can precede their acceptance by this list. Keep
+			// those promotions open rather than sealing them with displayed rows.
+			final pending = <int>{};
+			final arrivals = _treeBatchOverrides[previousCount];
+			pending.addAll(arrivals.where((id) => !acceptedIds.contains(id)));
+			arrivals.removeAll(pending);
+			_treeBatchBoundaries.add(watermark);
+			_treeBatchOverrides.add(pending);
+			changed = true;
+		}
+		if (changed) {
+			_lastTree = null;
+			_saveTreeBatches();
+			setState(() {});
+		}
+	}
+
 	Future<void> _mergeTrees({required bool rebuild}) async {
-		final newTreeSplitId = controller._items.fold<int>(0, (m, i) => max(m, i.item.representsKnownStubChildren.fold<int>(i.item.id, (n, j) => max(n, j.childId))));
-		_upgradedStubPostIds.removeWhere((id) => id <= newTreeSplitId);
-		_lastTreeOrder = null; // Reorder OK
-		_treeSplitId = newTreeSplitId;
-		widget.treeAdapter?.onTreeSplitIdChanged?.call(newTreeSplitId, _upgradedStubPostIds);
+		final maxId = controller.items.fold<int>(0, (m, i) => max(m, i.representsKnownStubChildren.fold<int>(i.id, (n, j) => max(n, j))));
+		_treeBatchBoundaries = [maxId];
+		_treeBatchOverrides = [<int>{}, <int>{}];
+		_lastTreeOrder = null; // Explicit merge permits reordering.
+		_lastTree = null;
+		_saveTreeBatches();
 		if (rebuild) {
+			setState(() {});
 			await _lockSliverForNextRebuild(bottomOnly: true);
 		}
 	}
@@ -1644,7 +2007,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			return;
 		}
 		_addedNetworkResumeCallback = false;
-		await update(source: RefreshableListUpdateSource.timer, extend: true);
+		await update(source: RefreshableListUpdateSource.timer);
 	}
 
 	Future<void> update({
@@ -1659,7 +2022,10 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		}
 		final cancelToken = CancelToken();
 		final updatingWithId = widget.id;
+		RefreshableListItem<T>? loadingStub;
 		final future = Future<void>.microtask(() async {
+			final previousList = originalList;
+			final previouslyLoadedIds = _getLoadedItemIds();
 			List<T>? newList;
 			final treeAdapter = widget.treeAdapter;
 			try {
@@ -1669,35 +2035,31 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					minUpdateDuration *= 2;
 				}
 				minUpdateDuration = overrideMinUpdateDuration ?? minUpdateDuration;
-				final lastItem = controller._items.tryLast?.item;
+				RefreshableListItem<T>? lastItem = controller._items.tryLast?.item;
 				if (mergeTrees) {
 					await _mergeTrees(rebuild: true);
 				}
+				if (extend && useTree && treeAdapter?.newRepliesAreLinear == true) {
+					// Only expand a control at the end; earlier subtrees stay untouched.
+					lastItem = controller._items.reversed.map((i) => i.item)
+						.tryFirstWhere((item) => !_refreshableTreeItems.isItemHidden(item).isHidden);
+				}
 				if (extend && treeAdapter != null && lastItem != null && lastItem.representsStubChildren) {
+					loadingStub = lastItem;
 					_refreshableTreeItems.itemLoadingOmittedItemsStarted(lastItem.parentIds, lastItem.id, cancelToken);
-					try {
-						newList = await treeAdapter.updateWithStubItems(
-							originalList!,
-							lastItem.representsUnknownStubChildren
-								? [ParentAndChildIdentifier.same(lastItem.id)]
-								: lastItem.representsKnownStubChildren,
-							cancelToken
-						);
-					}
-					catch (e, st) {
-						if (mounted && !cancelToken.isCancelled) {
-							alertError(context, e, st);
-						}
-					}
-					finally {
-						_refreshableTreeItems.itemLoadingOmittedItemsEnded(lastItem);
-					}
+					newList = await treeAdapter.updateWithStubItems(
+						originalList!,
+						lastItem.representsUnknownStubChildren
+							? [lastItem.id]
+							: lastItem.representsKnownStubChildren,
+						cancelToken
+					);
 				}
 				else if (extend && lastItem != null && treeAdapter != null && treeAdapter.isPaged && !treeAdapter.getIsPageStub(lastItem.item) && treeAdapter.getParentIds(lastItem.item).isNotEmpty) {
 					// If we aren't ending on unloaded pages, first reload the last loaded page
 					newList = await treeAdapter.updateWithStubItems(
 						originalList!,
-						[ParentAndChildIdentifier.same(treeAdapter.getParentIds(lastItem.item).first)],
+						[treeAdapter.getParentIds(lastItem.item).first],
 						cancelToken
 					);
 				}
@@ -1728,7 +2090,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 						// Load the first unloaded page
 						newList = await treeAdapter.updateWithStubItems(
 							originalList!,
-							[ParentAndChildIdentifier.same(firstUnloadedPageId)],
+							[firstUnloadedPageId],
 							cancelToken
 						);
 					}
@@ -1810,31 +2172,31 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				return;
 			}
 			if (!mounted) return;
-			updatingNow.value = null;
 			try {
 				if (mounted) {
 					await ModalRoute.of(context)?.popped.timeout(Duration.zero);
 					// Route is popping, just quit
+					updatingNow.value = null;
 					return;
 				}
 			}
 			on TimeoutException {
 				// No popping
 			}
+			if (!mounted || widget.id != updatingWithId) return;
 			if (mounted && (newList != null || error.value != null)) {
 				if (hapticFeedback) {
-					mediumHapticFeedback();
+					(widget.onUpdateHapticFeedback ?? mediumHapticFeedback)();
 				}
 				setState(() {
-					_updateList(newList ?? originalList, preserveScrollPosition:
-						newList != null && source != RefreshableListUpdateSource.top
-					);
+					_updateList(newList ?? originalList, previouslyLoadedIds: identical(previousList, originalList) ? previouslyLoadedIds : null,
+						preserveScrollPosition: newList != null && source != RefreshableListUpdateSource.top);
 				});
 			}
 			else if (mounted && newList == null && originalList != null && mergeTrees) {
 				// Just merge trees
 				if (hapticFeedback) {
-					mediumHapticFeedback();
+					(widget.onUpdateHapticFeedback ?? mediumHapticFeedback)();
 				}
 				setState(() {});
 			}
@@ -1844,14 +2206,23 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					error.value = (Exception('listUpdater returned null'), StackTrace.current);
 				});
 			}
+			// Remove the footer's loading space in the same frame as the new
+			// items, after _updateList has installed the scroll anchor.
+			updatingNow.value = null;
+		}).whenComplete(() {
+			final item = loadingStub;
+			if (item != null && mounted && widget.id == updatingWithId) {
+				_refreshableTreeItems.itemLoadingOmittedItemsEnded(item);
+			}
 		});
 		Future.microtask(() => updatingNow.value = (id: updatingWithId, future: future, cancelToken: cancelToken));
 		return future;
 	}
 
 	Future<void> acceptNewList(List<T> list) async {
+		final contentId = widget.id;
 		await controller.waitUntilDoneAutoScrolling();
-		if (!mounted) return;
+		if (!mounted || widget.id != contentId) return;
 		_updateList(list, preserveScrollPosition: true);
 		setState(() {});
 	}
@@ -1879,7 +2250,8 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		final depth = item.depth;
 		final depthWidth = depth > 0 ? min(width / 2, (pow(depth, 0.60) * 20)) : 0;
 		final height = widget.treeAdapter?.estimateHeight?.call(item.item, item.parentIds, width - depthWidth);
-		if (height != null && _refreshableTreeItems.isItemHidden(item) == TreeItemCollapseType.mutuallyCollapsed) {
+		final collapseType = _refreshableTreeItems.isItemHidden(item);
+		if (height != null && (collapseType == TreeItemCollapseType.mutuallyCollapsed || collapseType == TreeItemCollapseType.parentPreview)) {
 			return min(height, 90);
 		}
 		return height;
@@ -1909,6 +2281,24 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		}
 		final range = controller.useDummyItemsInRange;
 		return range != null && itemIndex < range.$2 && itemIndex > range.$1;
+	}
+
+	Widget _withTreeBorder(BuildContext context, RefreshableListItem<T> value, Widget child, {bool dummy = false}) {
+		if (!useTree) return child;
+		final depth = value.depth;
+		final colorDepth = value.colorDepth;
+		if (depth == 0 && colorDepth == 0) return child;
+		final width = dummy ? estimateWidth(context) : MediaQuery.sizeOf(context).width;
+		return Container(
+			margin: EdgeInsets.only(left: depth > 0 ? min(width / 2, (pow(depth, 0.60) * 20) - 5) : 0),
+			decoration: BoxDecoration(
+				border: colorDepth > 0 ? Border(left: BorderSide(
+					width: 5,
+					color: ChanceTheme.secondaryColorOf(context).withMinValue(0.5).withSaturation(0.5).shiftHue(colorDepth * 25).withValues(alpha: 0.7)
+				)) : null
+			),
+			child: child
+		);
 	}
 
 	Widget _itemBuilder(BuildContext context, RefreshableListItem<T> value, bool dummy) {
@@ -1956,24 +2346,9 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					]
 				]
 			);
-			if (useTree && value.depth > 0) {
-				return Container(
-					margin: EdgeInsets.only(
-						left: min(estimateWidth(context) / 2, (pow(value.depth, 0.60) * 20) - 5)
-					),
-					decoration: BoxDecoration(
-						border: Border(left: BorderSide(
-							width: 5,
-							color: ChanceTheme.secondaryColorOf(context).withMinValue(0.5).withSaturation(0.5).shiftHue(value.depth * 25).withValues(alpha: 0.7)
-						))
-					),
-					child: child
-				);
-			}
-			return child;
+			return _withTreeBorder(context, value, child, dummy: true);
 		}
 		Widget child;
-		Widget? collapsed;
 		CancelToken? loadingOmittedItems;
 		final TreeItemCollapseType? isHidden;
 		if (widget.treeAdapter != null && useTree) {
@@ -1982,7 +2357,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		else {
 			isHidden = null;
 		}
-		if (widget.treeAdapter != null && (useTree || value.representsStubChildren || value.representsUnloadedPages.isNotEmpty) && !isHidden.isHidden) {
+		if (widget.treeAdapter != null && value.isSyntheticParentOfId == null && (useTree || value.representsStubChildren || value.representsUnloadedPages.isNotEmpty) && !isHidden.isHidden) {
 			loadingOmittedItems = context.select<_RefreshableTreeItems<T>, CancelToken?>((c) => c.isItemLoadingOmittedItems(value.parentIds, value.id));
 		}
 		if (value.representsUnloadedPages.isNotEmpty) {
@@ -2076,11 +2451,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			child = widget.collapsedItemBuilder?.call(
 				context: context,
 				value: null,
-				collapsedChildIds: value.representsKnownStubChildren.map((x) => x.childId).toSet(),
+				collapsedChildIds: value.representsKnownStubChildren.toSet(),
+				showChildCount: true,
 				loading: loadingOmittedItems != null,
-				peekContentHeight: null,
+				showBody: false,
 				stubChildIds: value.representsKnownStubChildren,
-				alreadyDim: false
+				dim: false
 			) ?? Container(
 				height: 30,
 				alignment: Alignment.center,
@@ -2091,21 +2467,6 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			child = Builder(
 				builder: (context) => widget.itemBuilder(context, value.item, value.options)
 			);
-			collapsed = widget.collapsedItemBuilder?.call(
-				context: context,
-				value: value.item,
-				collapsedChildIds: value.treeDescendantIds,
-				loading: loadingOmittedItems != null,
-				peekContentHeight: (widget.treeAdapter?.collapsedItemsShowBody ?? false) ? double.infinity : null,
-				stubChildIds: null,
-				alreadyDim: value.filterCollapsed
-			);
-			if (value.filterCollapsed && collapsed != null) {
-				collapsed = Opacity(
-					opacity: 0.5,
-					child: collapsed
-				);
-			}
 		}
 		else {
 			child = const SizedBox(width: double.infinity);
@@ -2115,7 +2476,9 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				// Avoid possible heavy build+layout cost for hidden items
 				child = const SizedBox(width: double.infinity);
 			}
-			else if (isHidden == TreeItemCollapseType.mutuallyCollapsed ||
+			else if ((value.isSyntheticParentOfId != null && isHidden != TreeItemCollapseType.collapsed) || isHidden == TreeItemCollapseType.mutuallyCollapsed ||
+							isHidden == TreeItemCollapseType.parentPreview ||
+						isHidden == TreeItemCollapseType.parentOfDetachedSubtree ||
 								isHidden == TreeItemCollapseType.topLevelCollapsed ||
 								isHidden == TreeItemCollapseType.parentOfNewInsert) {
 				final Set<int> collapsedChildIds;
@@ -2132,22 +2495,28 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 						return e.key[value.parentIds.length] == value.id;
 					}).map((x) => x.key.last).toSet();
 				}
+				else if (isHidden == TreeItemCollapseType.parentOfDetachedSubtree) {
+					collapsedChildIds = _refreshableTreeItems.detachedChildIds(value.id).toSet();
+				}
 				else {
 					collapsedChildIds = value.treeDescendantIds;
 				}
-				child = widget.collapsedItemBuilder?.call(
+				final dim = value.isSyntheticParentOfId != null || isHidden == TreeItemCollapseType.mutuallyCollapsed;
+				final body = widget.collapsedItemBuilder?.call(
 					context: context,
 					value: value.item,
 					collapsedChildIds: collapsedChildIds,
+					showChildCount: value.isSyntheticParentOfId == null,
 					loading: loadingOmittedItems != null,
-					peekContentHeight: isHidden == TreeItemCollapseType.mutuallyCollapsed ? 90 : double.infinity,
+					showBody: true,
 					stubChildIds: null,
-					alreadyDim: false
-				) ?? Stack(
+					dim: dim
+				);
+				child = body ?? Stack(
 					alignment: Alignment.bottomRight,
 					children: [
 						child,
-						CupertinoButton(
+						if (value.isSyntheticParentOfId == null) CupertinoButton(
 							padding: EdgeInsets.zero,
 							onPressed: isHidden != TreeItemCollapseType.parentOfNewInsert ? null : () {
 								_refreshableTreeItems.revealNewInsertsBelow(value);
@@ -2162,8 +2531,23 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 						)
 					]
 				);
+				if (body == null && dim) child = Opacity(opacity: 0.5, child: child);
 			}
 			else {
+				Widget? collapsed;
+				final dim = value.isSyntheticParentOfId != null || value.filterCollapsed;
+				if (!isHidden.isHidden && !value.representsStubChildren && value.representsUnloadedPages.isEmpty) {
+					collapsed = widget.collapsedItemBuilder?.call(
+						context: context,
+						value: value.item,
+						collapsedChildIds: value.treeDescendantIds,
+						showChildCount: value.isSyntheticParentOfId == null || isHidden == TreeItemCollapseType.collapsed,
+						loading: loadingOmittedItems != null,
+						showBody: value.isSyntheticParentOfId == null && (widget.treeAdapter?.collapsedItemsShowBody ?? false),
+						stubChildIds: null,
+						dim: dim
+					);
+				}
 				child = AnimatedCrossFade(
 					key: ValueKey(value._key),
 					duration: _treeAnimationDuration,
@@ -2171,10 +2555,13 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					firstCurve: Curves.ease,
 					//secondCurve: Curves.ease,
 					firstChild: child,
-					secondChild: (!isHidden.isHidden && !value.representsStubChildren) ? (collapsed ?? const SizedBox(
-						height: 30,
-						width: double.infinity,
-						child: Text('Something hidden')
+					secondChild: (!isHidden.isHidden && !value.representsStubChildren) ? (collapsed ?? Opacity(
+						opacity: dim ? 0.5 : 1,
+						child: const SizedBox(
+							height: 30,
+							width: double.infinity,
+							child: Text('Something hidden')
+						)
 					)) : const SizedBox(
 						height: 0,
 						width: double.infinity
@@ -2182,21 +2569,46 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					crossFadeState: isHidden == null ? CrossFadeState.showFirst : CrossFadeState.showSecond,
 				);
 			}
-			if (value.parentIds.isNotEmpty && !isHidden.isHidden) {
-				child = widget.treeAdapter!.wrapTreeChild(child, value.parentIds);
-			}
 			if (isHidden != TreeItemCollapseType.mutuallyChildCollapsed) {
-				child = AnimatedSize(
-					duration: _treeAnimationDuration,
-					alignment: Alignment.topCenter,
-					curve: Curves.ease,
-					child: child
-				);
-				child = DefaultGestureDetector(
+				final isPreview = isHidden == TreeItemCollapseType.parentPreview || isHidden == TreeItemCollapseType.mutuallyCollapsed;
+				final content = isPreview ? IgnorePointer(child: child) : child;
+				child = Builder(builder: (context) => DefaultGestureDetector(
 					behavior: HitTestBehavior.translucent,
 					onTap: loadingOmittedItems?.cancel ?? () async {
 						if (!value.representsStubChildren) {
-							if (isHidden == TreeItemCollapseType.mutuallyCollapsed) {
+							if (value.isSyntheticParentOfId != null || isHidden == TreeItemCollapseType.parentOfDetachedSubtree) {
+								controller._lockSliverListAtKey(ValueKey(value._key));
+								if (value.isSyntheticParentOfId case final rootId?) {
+									final expansion = _refreshableTreeItems.syntheticParentExpansion;
+									final expanded = expansion[rootId];
+									expansion[rootId] = expanded == null
+										? context.findAncestorRenderObjectOfType<RenderSoftHeightCap>()!.isTruncated : !expanded;
+									_refreshableTreeItems._cache.clear();
+									_refreshableTreeItems.didUpdate();
+								}
+								else {
+									final detachedIds = _refreshableTreeItems.detachedChildIds(value.id).toSet();
+									if (detachedIds.isNotEmpty) {
+										final adapter = widget.treeAdapter!;
+										final batch = value.id == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, value.id);
+										for (final item in originalList ?? <T>[]) {
+											final id = adapter.getId(item);
+											if (adapter.getIsStub(item) || !detachedIds.contains(id)) continue;
+											_moveToTreeBatch(id, batch);
+										}
+										_lastTree = null;
+										_saveTreeBatches();
+										setState(() {});
+									}
+								}
+								try {
+									await _onTreeCollapseOrExpand(value, true);
+								}
+								finally {
+									controller._unlockSliverList();
+								}
+							}
+							else if (isHidden == TreeItemCollapseType.mutuallyCollapsed) {
 								context.read<_RefreshableTreeItems<T>>().swapSubtreeTo(value);
 								// This should be removed in forked_flutter
 								Future.delayed(_treeAnimationDuration, () => controller._alignToItemIfPartiallyAboveFold(value));
@@ -2237,6 +2649,24 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 							_loadOmittedItems(value);
 						}
 					},
+					child: content
+				));
+				if (isPreview) {
+					child = SoftHeightCap(
+						maxHeight: 90,
+						tolerance: MediaQuery.textScalerOf(context).scale(20),
+						child: child
+					);
+				}
+			}
+			if (value.parentIds.isNotEmpty && !isHidden.isHidden) {
+				child = widget.treeAdapter!.wrapTreeChild(child, value.parentIds);
+			}
+			if (isHidden != TreeItemCollapseType.mutuallyChildCollapsed) {
+				child = AnimatedSize(
+					duration: _treeAnimationDuration,
+					alignment: Alignment.topCenter,
+					curve: Curves.ease,
 					child: child
 				);
 			}
@@ -2248,10 +2678,10 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				child: child
 			);
 		}
-		if (value.highlighted) {
+		if (value.highlighted case final color?) {
 			child = ClipRect(
 				child: ColorFiltered(
-					colorFilter: ColorFilter.mode(ChanceTheme.secondaryColorOf(context).withValues(alpha: 0.2), BlendMode.srcOver),
+					colorFilter: ColorFilter.mode(color.resolve(context).withValues(alpha: 0.2), BlendMode.srcOver),
 					child: child
 				)
 			);
@@ -2259,25 +2689,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		if (value.pinned) {
 			child = ClipRect(
 				child: ColorFiltered(
-					colorFilter: ColorFilter.mode(ChanceTheme.secondaryColorOf(context).withValues(alpha: 0.05), BlendMode.srcOver),
+					colorFilter: ColorFilter.mode((value.highlighted?.resolve(context) ?? ChanceTheme.secondaryColorOf(context)).withValues(alpha: 0.05), BlendMode.srcOver),
 					child: child
 				)
 			);
 		}
-		final depth = value.depth;
-		if (depth > 0 && useTree) {
-			child = Container(
-				margin: EdgeInsets.only(left: min(MediaQuery.sizeOf(context).width / 2, (pow(depth, 0.60) * 20) - 5)),
-				decoration: BoxDecoration(
-					border: Border(left: BorderSide(
-						width: 5,
-						color: ChanceTheme.secondaryColorOf(context).withMinValue(0.5).withSaturation(0.5).shiftHue(value.depth * 25).withValues(alpha: 0.7)
-					))
-				),
-				child: child
-			);
-		}
-		return child;
+		return _withTreeBorder(context, value, child);
 	}
 
 	bool _shouldPreCollapseOnSubsequentEncounter(RefreshableListItem<T> item, _TreeNode<RefreshableListItem<T>> node) {
@@ -2310,8 +2727,8 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 
 	({
 		List<RefreshableListItem<T>> linear,
-		int? treeSplitId,
-		Set<int> upgradedStubPostIds,
+		List<int> treeBatchBoundaries,
+		List<Set<int>> treeBatchOverrides,
 		_Tree<T> tree,
 		bool initiallyCollapseSecondLevelReplies,
 		bool repliesToOPAreTopLevel,
@@ -2322,25 +2739,30 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		final orphans = <int, List<_TreeNode<RefreshableListItem<T>>>>{};
 		final orphanStubs = <int, List<int>>{};
 		final treeMap = <int, _TreeNode<RefreshableListItem<T>>>{};
-		// Old tree + some additions at the bottom
-		final treeRoots1 = <_TreeNode<RefreshableListItem<T>>>[];
-		// New tree
-		final treeRoots2 = <_TreeNode<RefreshableListItem<T>>>[];
 
 		final adapter = widget.treeAdapter;
 		if (adapter == null) {
 			print('Tried to reassemble a tree of $T with a null adapter');
 			return (tree: linear, automaticallyCollapsed: [], automaticallyTopLevelCollapsed: {});
 		}
+		if (adapter.newRepliesAreLinear &&
+				(_refreshableTreeItems.newlyInsertedItems.isNotEmpty || _refreshableTreeItems.newlyInsertedStubRepliesForItem.isNotEmpty)) {
+			// Linear batches replace the old reveal-in-place mechanism, including
+			// for loading controls. Discard any existing in-place insertion flags.
+			_refreshableTreeItems.newlyInsertedItems.clear();
+			_refreshableTreeItems.newlyInsertedStubRepliesForItem.clear();
+			_refreshableTreeItems._cache.clear();
+			forceRebuildId++;
+		}
 
 		// Stub loading can mutate the backing list before _updateList sees it.
 		// Include promotions recorded by the page or background watcher on every
 		// build, including rebuilds triggered within this list.
-		_upgradedStubPostIds.addAll(adapter.initialUpgradedStubPostIds ?? const <int>{});
+		_syncTreeBatchOverrides();
 		final lastTree = _lastTree;
 		if (lastTree != null &&
-		    _treeSplitId == lastTree.treeSplitId &&
-				setEquals(_upgradedStubPostIds, lastTree.upgradedStubPostIds) &&
+		    listEquals(_treeBatchBoundaries, lastTree.treeBatchBoundaries) &&
+				treeBatchOverridesEqual(_treeBatchOverrides, lastTree.treeBatchOverrides) &&
 				linear.length == lastTree.linear.length &&
 				adapter.initiallyCollapseSecondLevelReplies == lastTree.initiallyCollapseSecondLevelReplies &&
 				adapter.repliesToOPAreTopLevel == lastTree.repliesToOPAreTopLevel &&
@@ -2382,7 +2804,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					patchedAnyItems = true;
 					for (final item in lastTree.tree.tree) {
 						if (item.id == linear[i].id) {
-							item.options = linear[i].options;
+							item.options = linear[i].options.copyWith(knownTreeChildCount: item.options.knownTreeChildCount);
 						}
 					}
 					lastTree.linear[i].options = linear[i].options;
@@ -2397,15 +2819,68 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			}
 		}
 
-		final firstTreeBuild = _treeSplitId == null;
-		final treeSplitId = _treeSplitId ?? linear.fold<int>(0, (m, i) => max(m, i.representsKnownStubChildren.fold<int>(i.id, (n, j) => max(n, j.childId))));
-		bool inNewTree(int id) => id > treeSplitId || _upgradedStubPostIds.contains(id);
-		if (_treeSplitId == null && linear.length > 1) {
-			// Set initial tree-split ID to last post in thread
-			_treeSplitId = treeSplitId;
-			widget.treeAdapter?.onTreeSplitIdChanged?.call(treeSplitId, _upgradedStubPostIds);
-		}
+		if (_placeUnexposedTreeReplies(linear.map((item) => item.item))) _saveTreeBatches();
+		final hadSyntheticParents = _refreshableTreeItems.syntheticParents.isNotEmpty;
+		_refreshableTreeItems.syntheticParents.clear();
+		final firstTreeBuild = _treeBatchBoundaries.isEmpty;
+		final maxId = linear.fold<int>(0, (m, i) => max(m, i.representsKnownStubChildren.fold<int>(i.id, (n, j) => max(n, j))));
+		final boundaries = _treeBatchBoundaries;
+		final firstBoundary = boundaries.tryFirst ?? maxId;
+		int batchFor(int id) => adapter.newRepliesAreLinear ? treeBatchForId(boundaries, _treeBatchOverrides, id) : 0;
+		bool inNewTree(int id) => id > firstBoundary || _treeBatchOverrides.any((batch) => batch.contains(id));
+		final batchRoots = List.generate(boundaries.length + 1, (_) => <_TreeNode<RefreshableListItem<T>>>[]);
+
 		final Set<int> itemsWithOmittedReplies = {};
+
+		int rootOrderId(_TreeNode<RefreshableListItem<T>> node) => node.item.isSyntheticParentOfId ?? node.id;
+
+		void restoreTreeOrder(List<_TreeNode<RefreshableListItem<T>>> roots, Iterable<_TreeNode<RefreshableListItem<T>>> nodes) {
+			final lastTreeOrder = _lastTreeOrder;
+			if (lastTreeOrder == null || adapter.isPaged) return;
+			const infiniteIndex = 1 << 50;
+			mergeSort(roots, compare: (a, b) {
+				final idA = rootOrderId(a);
+				final idB = rootOrderId(b);
+				if (idA == adapter.opId) return idB == adapter.opId ? 0 : -1;
+				if (idB == adapter.opId) return 1;
+				final batchComparison = batchFor(idA).compareTo(batchFor(idB));
+				if (batchComparison != 0) return batchComparison;
+				if (adapter.newRepliesAreLinear && batchFor(idA) == boundaries.length) return 0;
+				final idxA = lastTreeOrder.treeRootIndexLookup[idA] ?? infiniteIndex;
+				final idxB = lastTreeOrder.treeRootIndexLookup[idB] ?? infiniteIndex;
+				return idxA.compareTo(idxB);
+			});
+			for (final node in nodes) {
+				if (adapter.newRepliesAreLinear && batchFor(node.id) == boundaries.length) continue;
+				mergeSort(node.children, compare: (a, b) {
+					final idxA = lastTreeOrder.treeChildrenIndexLookup[node.id]?[a.id] ?? infiniteIndex;
+					final idxB = lastTreeOrder.treeChildrenIndexLookup[node.id]?[b.id] ?? infiniteIndex;
+					return idxA.compareTo(idxB);
+				});
+			}
+		}
+
+		void addRoot(_TreeNode<RefreshableListItem<T>> node) {
+			final batch = batchFor(node.id);
+			final parentId = adapter.newRepliesAreLinear && node.parents.isEmpty && !adapter.getIsStub(node.item.item)
+				? adapter.getParentIds(node.item.item).tryFirstWhere((id) => id != adapter.opId && id != node.id && treeMap[id] != null &&
+					!adapter.getIsStub(treeMap[id]!.item.item) && batchFor(id) < batch)
+				: null;
+			if (parentId == null) {
+				batchRoots[batch].add(node);
+				return;
+			}
+			final parent = treeMap[parentId]!.item;
+			batchRoots[batch].add(_TreeNode(RefreshableListItem<T>(
+				item: parent.item,
+				options: parent.options,
+				id: parentId,
+				isSyntheticParentOfId: node.id,
+				state: this
+			), parentId, false)..children.add(node));
+			// This is display context, not an owner: trailing-branch checks must
+			// still stop at the detached reply rather than reaching the old parent.
+		}
 
 		void visitLinear(RefreshableListItem<T> item) {
 			final id = adapter.getId(item.item);
@@ -2415,22 +2890,58 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			}
 			treeMap[id] = node;
 			node.children.addAll(orphans[id] ?? []);
+			if (adapter.newRepliesAreLinear) {
+				for (final child in node.children) {
+					child.parents.add(node);
+				}
+			}
 			orphans.remove(id);
 			node.stubChildIds.addAll(orphanStubs[id] ?? []);
 			orphanStubs.remove(id);
-			final parentIds = adapter.getParentIds(item.item).toList();
 			if (id == adapter.opId) {
-				treeRoots1.insert(0, node);
+				// The tree root may quote items outside this tree. Those links
+				// must not also register it as a child or an unresolved orphan.
+				batchRoots[0].insert(0, node);
+				return;
 			}
-			else if (parentIds.isEmpty) {
-				treeRoots1.add(node);
+			final parentIds = adapter.getParentIds(item.item).toList();
+			if (adapter.newRepliesAreLinear && adapter.getIsStub(item.item)) {
+				// Pending children keep their source parents, regardless of which
+				// arrival batch will eventually contain their loaded bodies.
+				if (parentIds.isEmpty) batchRoots[0].add(node);
+				for (final parentId in parentIds) {
+					if (parentId == id) continue;
+					final parent = treeMap[parentId];
+					if (parent == null) {
+						orphanStubs.putIfAbsent(parentId, () => []).add(id);
+					}
+					else {
+						parent.stubChildIds.add(id);
+					}
+				}
+				return;
 			}
-			else if (adapter.newRepliesAreLinear && inNewTree(id)) {
-				final peekLastTreeItemSoFar = treeRoots1.tryLast?.lastDescendant;
-				final acceptableParentIds = peekLastTreeItemSoFar?.ownershipChain.toSet() ?? {};
-				parentIds.removeWhere((parentId) => parentId <= treeSplitId && !acceptableParentIds.contains(parentId));
+			final batch = batchFor(id);
+			if (parentIds.isEmpty) {
+				addRoot(node);
+			}
+			else if (adapter.newRepliesAreLinear) {
+				// A reply may extend an earlier batch's trailing branch: this
+				// appends to the displayed order without making the reader backtrack.
+				Set<int>? acceptableParentIds;
+				parentIds.removeWhere((parentId) {
+					final parent = treeMap[parentId];
+					if (parent != null && adapter.getIsStub(parent.item.item)) return true;
+					if (batchFor(parentId) == batch) return false;
+					if (acceptableParentIds == null) {
+						final peekLastTreeItemSoFar = batchRoots.reversed.expand((roots) => roots.reversed)
+							.tryFirstWhere((root) => !adapter.getIsStub(root.item.item))?.lastDescendant;
+						acceptableParentIds = peekLastTreeItemSoFar?.ownershipChain.toSet() ?? <int>{};
+					}
+					return !acceptableParentIds!.contains(parentId);
+				});
 				if (parentIds.isEmpty) {
-					treeRoots2.add(node);
+					addRoot(node);
 				}
 				else {
 					node.parents.addAll(parentIds.tryMap((id) => treeMap[id]));
@@ -2518,7 +3029,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				}
 				if (foundOP) {
 					if (adapter.repliesToOPAreTopLevel) {
-						treeRoots1.add(node);
+						addRoot(node);
 					}
 					else {
 						final op = treeMap[adapter.opId];
@@ -2533,32 +3044,38 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			}
 		}
 
-		final Iterable<RefreshableListItem<T>> oldItems;
-		final lastTreeOrder = _lastTreeOrder;
-		if (lastTreeOrder != null) {
-			// We need to sort the old roots first. or else we could have wrong order
-			// with newRepliesAreLinear. The optimization to add newest children in tree mode.
-			// This maybe is't perfect, there could be reordered final children with
-			// same final root in both trees. But it's an edge case.
-			oldItems = linear.where((item) => !inNewTree(item.id)).toList(growable: false);
-			const infiniteIndex = 1 << 50;
-			mergeSort(linear, compare: (a, b) {
-				final idxA = lastTreeOrder.treeRootIndexLookup[a.id] ?? infiniteIndex;
-				final idxB = lastTreeOrder.treeRootIndexLookup[b.id] ?? infiniteIndex;
-				return idxA.compareTo(idxB);
-			});
+		// Process each batch in the requested sort order. Parents may sort after
+		// their children; batch order always takes priority.
+		final itemsByBatch = List.generate(boundaries.length + 1, (_) => <RefreshableListItem<T>>[]);
+		for (final item in linear) {
+			itemsByBatch[item.id == adapter.opId || (adapter.newRepliesAreLinear && adapter.getIsStub(item.item)) ? 0 : batchFor(item.id)].add(item);
 		}
-		else {
-			oldItems = linear.where((item) => !inNewTree(item.id));
+		for (int batch = 0; batch < itemsByBatch.length; batch++) {
+			final items = itemsByBatch[batch];
+			items.forEach(visitLinear);
+			if (adapter.newRepliesAreLinear) {
+				// Resolve missing-parent roots before the next batch checks the tail.
+				final addedOrphans = <int>{};
+				for (final orphan in orphans.values.expand((nodes) => nodes)) {
+					if (orphan.parents.isEmpty && addedOrphans.add(orphan.id)) addRoot(orphan);
+				}
+				orphans.clear();
+				// Restore display order after connecting parents. Visiting in display
+				// order can put a reply before its other parents and lose those links.
+				// The next batch must still see the displayed trailing branch.
+				restoreTreeOrder(batchRoots[batch], items.map((item) => treeMap[item.id]!));
+			}
 		}
-
-		oldItems.forEach(visitLinear);
-		linear.where((item) => inNewTree(item.id)).forEach(visitLinear);
+		if (adapter.newRepliesAreLinear && filteredValues.isNotEmpty) {
+			// An absent owner may be filtered rather than unloaded. Do not expose
+			// its loading control through the root continuation.
+			orphanStubs.removeWhere((parentId, _) => filteredValues.any((item) => item.id == parentId));
+		}
 
 		final treeRoots = <_TreeNode<RefreshableListItem<T>>>[];
 		// Combine adjacent unloaded pages
 		final unloadedPages = <RefreshableListItem<T>>[];
-		for (final root in treeRoots1.followedBy(treeRoots2)) {
+		for (final root in batchRoots.expand((roots) => roots)) {
 			if (root.children.isEmpty
 			    && adapter.getHasOmittedReplies(root.item.item)
 					&& adapter.getIsPageStub(root.item.item)) {
@@ -2580,26 +3097,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 
 		if (!adapter.isPaged) {
 			final lastTreeOrder = _lastTreeOrder;
-			if (lastTreeOrder != null) {
-				const infiniteIndex = 1 << 50;
-				mergeSort(treeRoots, compare: (a, b) {
-					final idxA = lastTreeOrder.treeRootIndexLookup[a.id] ?? infiniteIndex;
-					final idxB = lastTreeOrder.treeRootIndexLookup[b.id] ?? infiniteIndex;
-					return idxA.compareTo(idxB);
-				});
-				for (final entry in treeMap.entries) {
-					mergeSort(entry.value.children, compare: (a, b) {
-						final idxA = lastTreeOrder.treeChildrenIndexLookup[entry.key]?[a.id] ?? infiniteIndex;
-						final idxB = lastTreeOrder.treeChildrenIndexLookup[entry.key]?[b.id] ?? infiniteIndex;
-						return idxA.compareTo(idxB);
-					});
-				}
-			}
+			restoreTreeOrder(treeRoots, treeMap.values);
 
 			final newOrder = _lastTreeOrder = (
 				treeRootIndexLookup: {
 					for (int i = 0; i < treeRoots.length; i++)
-						treeRoots[i].id: i
+						rootOrderId(treeRoots[i]): i
 				},
 				treeChildrenIndexLookup: treeMap.map((k, v) => MapEntry(k, {
 					for (int i = 0; i < v.children.length; i++)
@@ -2626,8 +3129,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 						}
 					}
 				}
-				mergeTreeOrders(current: newOrder.treeRootIndexLookup, old: lastTreeOrder.treeRootIndexLookup);
+				mergeTreeOrders(current: newOrder.treeRootIndexLookup, old: {
+					for (final entry in lastTreeOrder.treeRootIndexLookup.entries)
+						if (!adapter.newRepliesAreLinear || batchFor(entry.key) < boundaries.length) entry.key: entry.value
+				});
 				for (final order in newOrder.treeChildrenIndexLookup.entries) {
+					if (adapter.newRepliesAreLinear && batchFor(order.key) == boundaries.length) continue;
 					final old = lastTreeOrder.treeChildrenIndexLookup[order.key];
 					if (old != null) {
 						mergeTreeOrders(current: order.value, old: old);
@@ -2646,8 +3153,18 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				// Bail
 				throw const _TreeTooDeepException();
 			}
-			final item = node.item.copyWith(parentIds: parentIds);
+			final isSynthetic = node.item.isSyntheticParentOfId != null;
+			final item = node.item.copyWith(
+				parentIds: parentIds,
+				colorDepth: isSynthetic ? encountered[node.id]?.colorDepth ?? 0 : null
+			);
+			item.options = item.options.copyWith(knownTreeChildCount: node.children.length);
 			out.add(item);
+			if (isSynthetic) {
+				for (final child in node.children) {
+					_refreshableTreeItems.syntheticParents[child.id] = item;
+				}
+			}
 			final ids = [
 				...parentIds,
 				node.id
@@ -2658,7 +3175,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					_refreshableTreeItems.defaultPrimarySubtreeParents.putIfAbsent(node.id, () => parentIds.tryLast ?? -1);
 				}
 			}
-			else if (adapter.initiallyCollapseSecondLevelReplies &&
+			else if (!isSynthetic && adapter.initiallyCollapseSecondLevelReplies &&
 							 item.depth == 0 && // TODO: Test it
 							 (node.children.isNotEmpty || willAddOmittedChildNode)) {
 				automaticallyTopLevelCollapsed.add(node.id);
@@ -2685,23 +3202,21 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			}
 			if (willAddOmittedChildNode) {
 				if (
+					!adapter.newRepliesAreLinear &&
 					(
 						// Node has has unknown further replies, and didn't in the previous tree
 						(node.hasOmittedReplies && !_refreshableTreeItems.itemsWithUnknownStubReplies.contains(node.id)) ||
 						// Node has known further replies, and didn't have any in the previous tree
-						(node.stubChildIds.isNotEmpty && !node.stubChildIds.any((c) => c <= treeSplitId))
+						(node.stubChildIds.isNotEmpty && !node.stubChildIds.any((c) => c <= firstBoundary))
 					) &&
-					// We can trust treeSplitId,itemsWithUnknownStubReplies
+					// We can trust firstBoundary,itemsWithUnknownStubReplies
 					!firstTreeBuild
 				) {
 					_refreshableTreeItems.newlyInsertedStubRepliesForItem.putIfAbsent(ids, () => false);
 					_refreshableTreeItems._cache.removeWhere((k, _) => k.thisId == node.id);
 				}
 				out.add(item.copyWith(
-					representsKnownStubChildren: node.stubChildIds.map((childId) => ParentAndChildIdentifier(
-						parentId: node.id,
-						childId: childId
-					)).toList(),
+					representsKnownStubChildren: node.stubChildIds.toList(),
 					representsUnknownStubChildren: node.hasOmittedReplies
 				));
 				item.treeDescendantIds.addAll(node.stubChildIds);
@@ -2709,7 +3224,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					item.treeDescendantIds.add(-1);
 				}
 			}
-			encountered[node.id] = item;
+			if (!isSynthetic) encountered[node.id] = item;
 			return item.treeDescendantIds;
 		}
 		_TreeNode<RefreshableListItem<T>>? firstRoot;
@@ -2735,25 +3250,52 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				orphanEncountered.add(orphan.id);
 			}
 		}
-		for (final root in treeRoots) {
+		for (int i = 0; i < treeRoots.length; i++) {
+			final root = treeRoots[i];
 			if (adapter.getIsStub(root.item.item)) {
 				stubRoots.add(root);
 				continue;
 			}
-			dumpNode(root, root.parents.any((r) => r.id == adapter.opId) ? [adapter.opId] : []);
+			if (root.item.isSyntheticParentOfId != null) {
+				final batch = batchFor(rootOrderId(root));
+				while (i + 1 < treeRoots.length) {
+					final next = treeRoots[i + 1];
+					if (adapter.getIsStub(next.item.item)) {
+						stubRoots.add(next);
+						i++;
+						continue;
+					}
+					if (next.item.isSyntheticParentOfId == null || next.id != root.id || batchFor(rootOrderId(next)) != batch) break;
+					root.children.addAll(next.children);
+					i++;
+				}
+			}
+			dumpNode(root,
+				root.parents.any((r) => r.id == adapter.opId) ? [adapter.opId] : []);
 		}
-		if (firstRoot != null && (firstRoot.stubChildIds.isNotEmpty || firstRoot.hasOmittedReplies || stubRoots.isNotEmpty)) {
+		final expansion = _refreshableTreeItems.syntheticParentExpansion;
+		// A sibling's state follows the group's first root after grouping changes.
+		for (final entry in expansion.entries.toList()) {
+			expansion.remove(entry.key);
+			if (_refreshableTreeItems.syntheticParents[entry.key]?.isSyntheticParentOfId case final groupId?) expansion[groupId] = entry.value;
+		}
+		if (hadSyntheticParents || _refreshableTreeItems.syntheticParents.isNotEmpty) {
+			_refreshableTreeItems._cache.clear();
+		}
+		if (firstRoot != null && (firstRoot.stubChildIds.isNotEmpty || firstRoot.hasOmittedReplies || stubRoots.isNotEmpty ||
+				adapter.newRepliesAreLinear && orphanStubs.isNotEmpty)) {
 			if (
+				!adapter.newRepliesAreLinear &&
 				(
 					// Node has has unknown further replies, and didn't in the previous tree
 					firstRoot.hasOmittedReplies && !_refreshableTreeItems.itemsWithUnknownStubReplies.contains(firstRoot.id) ||
 					// Node has known further replies, and didn't have any in the previous tree
 					!(
-						(firstRoot.stubChildIds.isNotEmpty && firstRoot.stubChildIds.any((c) => c <= treeSplitId)) ||
-						stubRoots.any((r) => r.id <= treeSplitId)
+						(firstRoot.stubChildIds.isNotEmpty && firstRoot.stubChildIds.any((c) => c <= firstBoundary)) ||
+						stubRoots.any((r) => r.id <= firstBoundary)
 					)
 				) &&
-				// We can trust treeSplitId,itemsWithUnknownStubReplies
+				// We can trust firstBoundary,itemsWithUnknownStubReplies
 				!firstTreeBuild
 			) {
 				_refreshableTreeItems.newlyInsertedStubRepliesForItem.putIfAbsent([firstRoot.id], () => false);
@@ -2762,14 +3304,11 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			out.add(firstRoot.item.copyWith(
 				parentIds: [],
 				representsKnownStubChildren: [
-					...firstRoot.stubChildIds.map((childId) => ParentAndChildIdentifier(
-						parentId: firstRoot!.id,
-						childId: childId
-					)),
-					...stubRoots.map((r) => ParentAndChildIdentifier(
-						parentId: r.parents.tryLast?.id ?? firstRoot!.id,
-						childId: r.id
-					))
+					...firstRoot.stubChildIds,
+					if (adapter.newRepliesAreLinear)
+						for (final entry in orphanStubs.entries)
+							...entry.value,
+					...stubRoots.map((r) => r.id)
 				].toList(),
 				representsUnknownStubChildren: firstRoot.hasOmittedReplies,
 				depth: 0
@@ -2783,11 +3322,11 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			}
 		}
 		if (!adapter.newRepliesAreLinear && linear.length > 1) {
-			// In "old" tree behaviour, we use treeSplitId to track new insertions
+			// In "old" tree behaviour, we use firstBoundary to track new insertions
 			// It needs to be updated after each rebuild
-			final treeSplitId = _treeSplitId = linear.fold<int>(0, (m, i) => max(m, i.representsKnownStubChildren.fold<int>(i.id, (n, j) => max(n, j.childId))));
-			_upgradedStubPostIds.clear();
-			widget.treeAdapter?.onTreeSplitIdChanged?.call(treeSplitId, _upgradedStubPostIds);
+			_treeBatchBoundaries = [maxId];
+			_treeBatchOverrides = [<int>{}, <int>{}];
+			_saveTreeBatches();
 		}
 		_refreshableTreeItems.itemsWithUnknownStubReplies.addAll(itemsWithOmittedReplies);
 		_needToTransitionNewlyInsertedItems = true;
@@ -2810,8 +3349,8 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		final tree = (tree: out, automaticallyCollapsed: automaticallyCollapsed, automaticallyTopLevelCollapsed: automaticallyTopLevelCollapsed);
 		_lastTree = (
 			linear: linear.toList(growable: false),
-			treeSplitId: _treeSplitId,
-			upgradedStubPostIds: _upgradedStubPostIds.toSet(),
+			treeBatchBoundaries: _treeBatchBoundaries.toList(),
+			treeBatchOverrides: copyTreeBatchOverrides(_treeBatchOverrides),
 			tree: tree,
 			initiallyCollapseSecondLevelReplies: adapter.initiallyCollapseSecondLevelReplies,
 			repliesToOPAreTopLevel: adapter.repliesToOPAreTopLevel,
@@ -2864,9 +3403,16 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					}
 					final result = widget.useFiltersFromContext && filterableAdapter != null ? filter.filter(pair.$1, pair.$2) : null;
 					if (result != null) {
-						final options = switch ((result.type.hideThumbnails, result.type.hide)) {
-							(false, false) => normalOptions,
-							(bool hideThumbnails, bool hide) => RefreshableListItemOptions(
+						final options = switch ((result.type.hideThumbnails, result.type.hide, result.type.highlight, result.matchedText)) {
+							(false, false, _, null) => normalOptions,
+							(false, false, null, _) => normalOptions,
+							(bool hideThumbnails, bool hide, HighlightColor color, String pattern) => RefreshableListItemOptions(
+								queryPattern: queryPattern,
+								hideThumbnails: hideThumbnails,
+								inFilterFooter: hide,
+								highlightPattern: (pattern, color.resolve(context))
+							),
+							(bool hideThumbnails, bool hide, _, _) => RefreshableListItemOptions(
 								queryPattern: queryPattern,
 								hideThumbnails: hideThumbnails,
 								inFilterFooter: hide
@@ -2949,16 +3495,27 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			}
 			else if (widget.treeAdapter != null) {
 				final adapter = widget.treeAdapter!;
-				RefreshableListItem<T>? stubItem;
+				(RefreshableListItem<T>, List<int>)? stub;
+				void maybeAddStubItem() {
+					final item = stub;
+					if (item == null) return;
+					values.add(RefreshableListItem(
+						item: item.$1.item,
+						options: const RefreshableListItemOptions(),
+						id: item.$1.id,
+						representsKnownStubChildren: item.$2,
+						state: this
+					));
+					stub = null;
+				}
 				final unloadedPages = <RefreshableListItem<T>>[];
 				RefreshableListItem<T>? deferredUnloadedPage;
 				final items = values;
 				values = [];
 				for (final item in items) {
 					final isUnloadedPage = adapter.getHasOmittedReplies(item.item) && adapter.getIsPageStub(item.item);
-					if (stubItem != null && !adapter.getIsStub(item.item)) {
-						values.add(stubItem);
-						stubItem = null;
+					if (!adapter.getIsStub(item.item)) {
+						maybeAddStubItem();
 					}
 					if (unloadedPages.isNotEmpty && !isUnloadedPage) {
 						if (adapter.getParentIds(item.item).contains(unloadedPages.last.id)) {
@@ -2991,17 +3548,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 						}
 					}
 					if (adapter.getIsStub(item.item)) {
-						stubItem ??= RefreshableListItem(
-							item: item.item, // Arbitrary
-							options: const RefreshableListItemOptions(), // Arbitrary
-							id: item.id, // Arbitrary
-							representsKnownStubChildren: [],
-							state: this
-						);
-						stubItem.representsKnownStubChildren.add(ParentAndChildIdentifier(
-							parentId: adapter.getParentIds(item.item).tryFirst ?? adapter.opId,
-							childId: adapter.getId(item.item)
-						));
+						(stub ??= (item, [])).$2.add(adapter.getId(item.item));
 					}
 					else if (isUnloadedPage) {
 						unloadedPages.add(item);
@@ -3009,17 +3556,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					else {
 						values.add(item);
 						if (adapter.getHasOmittedReplies(item.item)) {
-							stubItem ??= RefreshableListItem(
-								item: item.item, // Arbitrary
-								options: const RefreshableListItemOptions(), // Arbitrary
-								id: item.id, // Arbitrary
-								representsKnownStubChildren: [],
-								state: this
-							);
-							stubItem.representsKnownStubChildren.add(ParentAndChildIdentifier(
-								parentId: adapter.getId(item.item),
-								childId: adapter.getId(item.item)
-							));
+							(stub ??= (item, [])).$2.add(adapter.getId(item.item));
 						}
 					}
 				}
@@ -3028,9 +3565,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				}
 				// Intentionally not adding deferred final page. It confuses reloading.
 				// If you just pull to refresh you will get latest page.
-				if (stubItem != null) {
-					values.add(stubItem);
-				}
+				maybeAddStubItem();
 			}
 			controller.setItems(values);
 			final addedItemsFromExtension = _addedItemsFromExtension;
@@ -3172,6 +3707,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 																						widget.onFilterChanged?.call('');
 																					},
 																					onChanged: (searchText) {
+																						_invalidateSearchLayout();
 																						setState(() {
 																							if (searchText.isEmpty) {
 																								_lastTreeOrder = null;
@@ -3880,6 +4416,7 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 	RefreshableListState<T>? state;
 	final Map<(int, bool), List<Completer<void>>> _itemCacheCallbacks = {};
 	int? currentTargetIndex;
+	CancelToken? _scrollCancelToken;
 	(int, int)? useDummyItemsInRange;
 	bool? _useTree;
 	final Map<int, RefreshableListItem<T>> _newInsertIndices = {};
@@ -3892,7 +4429,8 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 	}
 	void invalidateAfter(RefreshableListItem<T> item, bool looseEquality) {
 		final index = looseEquality ?
-			_items.indexWhere((i) => i.item.item == item.item && i.item.representsStubChildren == item.representsStubChildren) :
+			_items.indexWhere((i) => i.item.item == item.item && i.item.representsStubChildren == item.representsStubChildren &&
+				i.item.isSyntheticParentOfId == item.isSyntheticParentOfId) :
 			_items.indexWhere((i) => i.item == item);
 		if (index == -1) {
 			print('Could not find $item in list to invalidate after');
@@ -3936,6 +4474,8 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 					_itemCacheCallbacks.remove(position);
 				}
 			}
+			// Initial exposure needs the row offsets cached by this layout.
+			if (!_isDisposed && index == _lastLaidOutRange?.$2) state?._recordTreeExposure();
 		}
 	}
 	Future<void> _onSlowScroll() async {
@@ -3972,6 +4512,12 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			return;
 		}
 		slowScrolls.didUpdate();
+		if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.idle) {
+			state?._recordTreeExposure();
+		}
+		else {
+			WidgetsBinding.instance.addPostFrameCallback((_) => state?._recordTreeExposure());
+		}
 		if (scrollControllerPositionLooksGood) {
 			final overscrollAmount = scrollController!.position.pixels - scrollController!.position.maxScrollExtent;
 			overscrollFactor.value = (overscrollAmount / _overscrollTriggerThreshold).clamp(0, 1);
@@ -4006,6 +4552,7 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 	@override
 	void dispose() {
 		_isDisposed = true;
+		_scrollCancelToken?.cancel();
 		_scrollWaitsEnabled.value = false;
 		_scrollWaitsEnabled.dispose();
 		scrollController?.removeListener(_onScrollControllerNotification);
@@ -4017,6 +4564,7 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 	}
 	void newContentId(String contentId) {
 		if (this.contentId != null && this.contentId != contentId) {
+			cancelCurrentAnimation();
 			for (final cbs in _itemCacheCallbacks.values) {
 				for (final cb in cbs) {
 					cb.completeError(Exception('page changed'));
@@ -4052,6 +4600,17 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			_items[0].item = items[0];
 		}
 		else if (!listEquals(items, this.items.toList())) {
+			final listState = state;
+			if (listState != null && listState._lastExposedTreeIndex >= 0) {
+				// Keep the protected prefix anchored when rows are inserted, removed,
+				// or explicitly moved. Cyclic threads can remove its final row.
+				final indices = {for (int i = 0; i < items.length; i++) items[i]._key: i};
+				int last = -1;
+				for (final row in _items.take(listState._lastExposedTreeIndex + 1)) {
+					last = max(last, indices[row.item._key] ?? -1);
+				}
+				listState._lastExposedTreeIndex = last;
+			}
 			final oldCachedHeights = (state?.useTree == _useTree) ? <RefreshableListItem<T>, double>{
 				for (final item in _items)
 					if (item.cachedHeight != null)
@@ -4070,6 +4629,7 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			if (_isDisposed) {
 				return;
 			}
+			state?._recordTreeExposure();
 			slowScrolls.didUpdate(now: true);
 			notifyListeners();
 		});
@@ -4134,10 +4694,10 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 		Curve curve = Curves.easeInOut,
 		bool revealIfHidden = true
 	}) async {
-		int targetIndex = _items.indexWhere((i) => f(i.item.item));
+		int targetIndex = _items.indexWhere((i) => i.item.isSyntheticParentOfId == null && f(i.item.item));
 		if (targetIndex == -1) {
 			if (orElseLast != null) {
-				targetIndex = _items.lastIndexWhere((i) => orElseLast(i.item.item));
+				targetIndex = _items.lastIndexWhere((i) => i.item.isSyntheticParentOfId == null && orElseLast(i.item.item));
 			}
 			if (targetIndex == -1) {
 				throw const ItemNotFoundException('No matching item to scroll to');
@@ -4151,10 +4711,10 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 		Duration duration = const Duration(milliseconds: 200),
 		bool revealIfHidden = true
 	}) async {
-		int targetIndex = _items.indexWhere((i) => f(i.item.item));
+		int targetIndex = _items.indexWhere((i) => i.item.isSyntheticParentOfId == null && f(i.item.item));
 		if (targetIndex == -1) {
 			if (orElseLast != null) {
-				targetIndex = _items.lastIndexWhere((i) => orElseLast(i.item.item));
+				targetIndex = _items.lastIndexWhere((i) => i.item.isSyntheticParentOfId == null && orElseLast(i.item.item));
 			}
 			if (targetIndex == -1) {
 				throw const ItemNotFoundException('No matching item to scroll to');
@@ -4194,48 +4754,71 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 				cost++;
 			}
 		}
-		if (cost > 20) {
-			useDummyItemsInRange = proposedRange;
-			for (final item in _items) {
-				item.cachedOffset = null;
-				item.cachedHeight = null;
-			}
-			state?._rebuild();
-			try {
-				await SchedulerBinding.instance.endOfFrame;
-				await _animateToIndex(targetIndex, alignment: alignment, duration: duration, curve: curve, startPixels: startPixels, revealIfHidden: revealIfHidden);
-			}
-			catch (e, st) {
-				print(e);
-				print(st);
-			}
-			for (int i = 0; i < _items.length; i++) {
-				_items[i].cachedOffset = null;
-				if (i < proposedRange.$2 && i > proposedRange.$1) {
-					_items[i].cachedHeight = null;
+		cancelCurrentAnimation();
+		final cancelToken = CancelToken();
+		_scrollCancelToken = cancelToken;
+		currentTargetIndex = targetIndex;
+		try {
+			if (cost > 20) {
+				useDummyItemsInRange = proposedRange;
+				for (final item in _items) {
+					item.cachedOffset = null;
+					item.cachedHeight = null;
 				}
-			}
-			try {
-				if (targetIndex == itemsLength - 1) {
-					_lockSliverListAtEnd();
-				}
-				else {
-					_lockSliverListAtKey(ValueKey(_items[targetIndex].item._key));
-				}
-				useDummyItemsInRange = null;
 				state?._rebuild();
-				await SchedulerBinding.instance.endOfFrame;
-				await SchedulerBinding.instance.endOfFrame;
+				try {
+					await SchedulerBinding.instance.endOfFrame;
+					if (cancelToken.isCancelled) return;
+					await _animateToIndex(targetIndex, alignment: alignment, duration: duration, curve: curve, startPixels: startPixels, revealIfHidden: revealIfHidden, cancelToken: cancelToken);
+				}
+				catch (e, st) {
+					if (cancelToken.isCancelled) return;
+					print(e);
+					print(st);
+				}
+				if (cancelToken.isCancelled) return;
+				try {
+					if (targetIndex == itemsLength - 1) {
+						_lockSliverListAtEnd();
+					}
+					else {
+						_lockSliverListAtKey(ValueKey(_items[targetIndex].item._key));
+					}
+					_clearDummyItems();
+					await SchedulerBinding.instance.endOfFrame;
+					await SchedulerBinding.instance.endOfFrame;
+				}
+				finally {
+					if (identical(_scrollCancelToken, cancelToken)) _unlockSliverList();
+				}
 			}
-			finally {
+			if (cancelToken.isCancelled) return;
+			await _animateToIndex(targetIndex, alignment: alignment, duration: duration, curve: curve, startPixels: startPixels, revealIfHidden: revealIfHidden, cancelToken: cancelToken);
+		}
+		on DioError {
+			if (!cancelToken.isCancelled) rethrow;
+		}
+		finally {
+			if (identical(_scrollCancelToken, cancelToken)) {
+				_clearDummyItems();
+				_scrollCancelToken = null;
+				currentTargetIndex = null;
 				_unlockSliverList();
+				// The last scroll notification can arrive while the target is still set.
+				if (!_isDisposed && !cancelToken.isCancelled) slowScrolls.didUpdate();
 			}
 		}
-		else {
-			// Just to be safe
-			useDummyItemsInRange = null;
+	}
+
+	void _clearDummyItems() {
+		final range = useDummyItemsInRange;
+		if (range == null) return;
+		useDummyItemsInRange = null;
+		for (int i = 0; i < _items.length; i++) {
+			_items[i].cachedOffset = null;
+			if (i > range.$1 && i < range.$2) _items[i].cachedHeight = null;
 		}
-		await _animateToIndex(targetIndex, alignment: alignment, duration: duration, curve: curve, startPixels: startPixels, revealIfHidden: revealIfHidden);
+		state?._rebuild();
 	}
 	void _lockSliverListAtKey(Key key) {
 		// This is not supported on flutter master
@@ -4251,12 +4834,13 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 		required Duration duration,
 		Curve curve = Curves.easeInOut,
 		required double startPixels,
-		required bool revealIfHidden
+		required bool revealIfHidden,
+		required CancelToken cancelToken
 	}) async {
 		try {
+			if (cancelToken.isCancelled) return;
 			print('$contentId animating to $targetIndex (${_items[targetIndex].item.item}) (alignment: $alignment)');
 			final start = DateTime.now();
-			currentTargetIndex = targetIndex;
 			if (revealIfHidden && isItemHidden(_items[targetIndex].item).isHidden) {
 				if (targetIndex < firstVisibleIndex) {
 					final index = _items.indexWhere((i) => !isItemHidden(i.item).isHidden, targetIndex);
@@ -4266,6 +4850,7 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 				}
 				await state?._refreshableTreeItems.unhideItem(_items[targetIndex].item, includingParents: true);
 			}
+			if (cancelToken.isCancelled) return;
 			final initialContentId = contentId;
 			if (_estimateOffset(targetIndex) == null) {
 				// Or it will hang
@@ -4274,7 +4859,15 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 					duration = minDuration;
 				}
 			}
+			Duration remainingDuration(double destination) {
+				final totalDistance = (startPixels - destination).abs();
+				final remainingDistance = (scrollController!.position.pixels - destination).abs();
+				final fraction = totalDistance.isFinite && remainingDistance.isFinite && totalDistance >= 1
+					? (remainingDistance / totalDistance).clamp(0.0, 1.0) : 1.0;
+				return Duration(milliseconds: max(50, (duration.inMilliseconds * fraction).round()));
+			}
 			Future<bool> attemptResolve() async {
+				if (cancelToken.isCancelled) return true;
 				if (scrollController!.position.outOfRange) {
 					scrollController!.position.jumpTo(scrollController!.position.maxScrollExtent);
 				}
@@ -4297,28 +4890,31 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 				if (startPixels == estimate) {
 					return true;
 				}
+				if ((estimate - scrollController!.position.pixels).abs() < 50) {
+					await _tryCachingItem(targetIndex);
+					if (cancelToken.isCancelled || _items[targetIndex].cachedOffset != null) return true;
+				}
 				_itemCacheCallbacks.putIfAbsent((targetIndex, estimate > scrollController!.position.pixels), () => []).add(completer);
 				final cc = curve.recurve(
 					start: startPixels,
 					current: scrollController!.position.pixels,
 					end: estimate
 				);
-				if ((estimate - scrollController!.position.pixels < 50)) {
-					await _tryCachingItem(targetIndex);
-				}
-				final delay = Duration(milliseconds: max(50, (duration * ((estimate - scrollController!.position.pixels) / (startPixels - estimate)).abs()).inMilliseconds));
+				final delay = remainingDuration(estimate);
 				scrollController!.animateTo(
 					estimate,
 					duration: delay,
 					curve: cc
 				);
-				await Future.any([completer.future, Future.wait([Future.delayed(const Duration(milliseconds: 50)), Future.delayed(duration ~/ 4)])]);
+				await Future.any([completer.future, cancelToken.whenCancel, Future.wait([Future.delayed(const Duration(milliseconds: 50)), Future.delayed(duration ~/ 4)])]);
+				if (cancelToken.isCancelled) return true;
 				return (_items[targetIndex].cachedOffset != null);
 			}
 			if (_items[targetIndex].cachedOffset == null || _items[targetIndex].cachedHeight == null) {
 				while (contentId == initialContentId && !(await attemptResolve()) && DateTime.now().difference(start).inSeconds < 7 && targetIndex == currentTargetIndex) {
 					// Keep trying
 				}
+				if (cancelToken.isCancelled) return;
 				if (initialContentId != contentId) {
 					print('List was hijacked ($initialContentId -> $contentId)');
 					return;
@@ -4334,30 +4930,14 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			if (_isDisposed) {
 				return;
 			}
-			double atAlignment0 = _items[targetIndex].cachedOffset! - topOffset;
-			final alignmentSlidingWindow = scrollController!.position.viewportDimension - (_items[targetIndex].cachedHeight! + topOffset + bottomOffset);
-			if (targetIndex == _items.length - 1) {
-				// add offset to reveal the full footer
-				atAlignment0 += 110;
-				if (state?.filteredValues.isNotEmpty ?? false) {
-					atAlignment0 += 50;
-				}
-			}
-			else if (targetIndex == 0 && state?.widget.filterableAdapter != null && alignment >= 0) {
-				// subtract offset to reveal the search bar
-				atAlignment0 = 0;
-			}
-			else {
-				atAlignment0 += 1;
-			}
-			final finalDestinationUnclamped = atAlignment0 - (alignmentSlidingWindow * alignment);
+			final finalDestinationUnclamped = _alignmentDestination(targetIndex, alignment);
 			if (finalDestinationUnclamped > scrollController!.position.maxScrollExtent &&
 					(_items.last.cachedHeight == null || _items.last.cachedOffset == null)) {
 				// Need to actually figure out the height
-				final penultimateDuration = duration * ((scrollController!.position.maxScrollExtent - scrollController!.position.pixels) / (startPixels - scrollController!.position.maxScrollExtent)).abs();
+				final penultimateDuration = remainingDuration(scrollController!.position.maxScrollExtent);
 				await scrollController!.animateTo(
 					scrollController!.position.maxScrollExtent,
-					duration: penultimateDuration > const Duration(milliseconds: 50) ? penultimateDuration : const Duration(milliseconds: 50),
+					duration: penultimateDuration,
 					curve: curve.recurve(
 						start: startPixels,
 						current: scrollController!.position.pixels,
@@ -4365,6 +4945,7 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 					)
 				);
 			}
+			if (cancelToken.isCancelled) return;
 
 			// The scrollController's maxScrollExtent is not trustworthy
 			double maxScrollExtent;
@@ -4382,10 +4963,10 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			}
 			final finalDestination = finalDestinationUnclamped.clamp(0.0, maxScrollExtent);
 			if (scrollController!.position.pixels != finalDestination) {
-				final finalDuration = duration * ((finalDestination - scrollController!.position.pixels) / (startPixels - finalDestination)).abs();
+				final finalDuration = remainingDuration(finalDestination);
 				await scrollController!.animateTo(
 					finalDestination,
-					duration: finalDuration > const Duration(milliseconds: 50) ? finalDuration : const Duration(milliseconds: 50),
+					duration: finalDuration,
 					curve: curve.recurve(
 						start: startPixels,
 						current: scrollController!.position.pixels,
@@ -4393,16 +4974,47 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 					)
 				);
 			}
+			if (cancelToken.isCancelled) return;
 			await SchedulerBinding.instance.endOfFrame;
-			await waitUntilScrollingStops();
+			await waitUntilScrollingStops(cancelToken: cancelToken);
 		}
 		finally {
-			currentTargetIndex = null;
-			_unlockSliverList();
+			if (identical(_scrollCancelToken, cancelToken)) _unlockSliverList();
 		}
 	}
 	void cancelCurrentAnimation() {
+		_scrollCancelToken?.cancel();
 		currentTargetIndex = null;
+		_clearDummyItems();
+	}
+	double? _alignmentOffset(int index, double alignment) {
+		final viewportHeight = scrollController!.position.viewportDimension - topOffset - bottomOffset;
+		final itemHeight = _items[index].cachedHeight!;
+		final offset = (viewportHeight - itemHeight) * alignment;
+		return offset.isFinite && offset < viewportHeight && offset > -itemHeight ? offset : null;
+	}
+	double _alignmentDestination(int index, double alignment) {
+		final itemTop = _items[index].cachedOffset! - topOffset;
+		final offset = _alignmentOffset(index, alignment);
+		// Height changes can turn a valid saved alignment into a destination
+		// outside the post. Fall back to that post, not an unrelated thread edge.
+		if (offset == null) return itemTop;
+		// Chrome adjustments belong to explicit top/bottom alignments, not every
+		// saved reading position within the first or last post.
+		if (index == _items.length - 1 && alignment == 1) {
+			return itemTop + 110 + ((state?.filteredValues.isNotEmpty ?? false) ? 50 : 0) - offset;
+		}
+		if (index == 0 && state?.widget.filterableAdapter != null && alignment == 0) return 0;
+		return itemTop + 1 - offset;
+	}
+	bool isAtAlignment(bool Function(T val) f, {double? alignment}) {
+		if (!scrollControllerPositionLooksGood) return false;
+		final index = _items.indexWhere((item) => f(item.item.item));
+		if (index == -1 || _items[index].cachedOffset == null || _items[index].cachedHeight == null) return false;
+		if (alignment == null) return _isOnscreen(_items[index]);
+		final position = scrollController!.position;
+		final destination = _alignmentDestination(index, alignment).clamp(position.minScrollExtent, position.maxScrollExtent);
+		return (position.pixels - destination).abs() <= 1;
 	}
 	double getItemAlignment(int index) {
 		if (!scrollControllerPositionLooksGood) {
@@ -4411,7 +5023,11 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 		}
 		final viewportStart = scrollController!.position.pixels + topOffset;
 		final itemStart = _items[index].cachedOffset ?? viewportStart;
-		return (itemStart - viewportStart) / (scrollController!.position.viewportDimension - ((_items[index].cachedHeight ?? 0) + topOffset + bottomOffset));
+		final window = scrollController!.position.viewportDimension - ((_items[index].cachedHeight ?? 0) + topOffset + bottomOffset);
+		// Below one logical pixel, the alignment is too sensitive to layout noise.
+		if (window.abs() < 1) return 0;
+		final alignment = (itemStart - viewportStart) / window;
+		return alignment.isFinite ? alignment : 0;
 	}
 	double getItemEndAlignment(int index) {
 		if (!scrollControllerPositionLooksGood) {
@@ -4599,13 +5215,14 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 		return false;
 	}
 	Future<void> blockAndUpdate() async {
+		lightHapticFeedback();
 		_lastLaidOutRange = null;
 		state?.originalList = null;
 		state?.sortedList = null;
 		state?._lastTreeOrder = null;
 		state?._rebuild(); // Force [block]
 		setItems([]);
-		await state?.update();
+		await state?.update(hapticFeedback: true);
 		slowScrolls.didUpdate(now: true);
 	}
 	Future<void> update() async {
@@ -4642,10 +5259,11 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			return;
 		}
 		_lastLaidOutRange = (startIndex, endIndex);
+		// Autoscroll needs offsets for the displayed results during search too.
+		for (int i = startIndex; i <= endIndex; i++) {
+			_tryCachingItem(i);
+		}
 		if (state?.searching == false) {
-			for (int i = startIndex; i <= endIndex; i++) {
-				_tryCachingItem(i);
-			}
 			_newInsertIndices.removeWhere((i, item) {
 				if (i < startIndex || i >= endIndex) {
 					// i >= endIndex is used to always reveal the last item

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:math';
 import 'dart:ui';
@@ -9,6 +10,7 @@ import 'package:chan/models/post.dart';
 import 'package:chan/models/thread.dart';
 import 'package:chan/pages/overscroll_modal.dart';
 import 'package:chan/pages/posts.dart';
+import 'package:chan/services/apple.dart';
 import 'package:chan/services/audio.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/launch_url_externally.dart';
@@ -43,7 +45,6 @@ import 'package:flutter/material.dart';
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'package:home_indicator/home_indicator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const double _thumbnailSize = 60;
@@ -237,7 +238,7 @@ class _GalleryPageState extends State<GalleryPage> {
 			final screenHeight = mediaQueryData.size.height;
 			final screenTopViewPadding = mediaQueryData.viewPadding.top;
 			final screenBottomViewPadding = mediaQueryData.viewPadding.bottom;
-			final gridViewHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && (Persistence.settings.useStatusBarWorkaround ?? false)) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
+			final gridViewHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && Persistence.settings.useStatusBarWorkaround == true) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
 			final gridViewRowCount = (gridViewHeight / (Settings.instance.thumbnailSize * 1.5)).ceil();
 			final gridViewSquareSize = gridViewHeight / gridViewRowCount;
 			final gridViewWidthEstimate = ((widget.attachments.length + 1) / gridViewRowCount).ceil() * gridViewSquareSize;
@@ -390,22 +391,10 @@ class _GalleryPageState extends State<GalleryPage> {
 			return;
 		}
 		if (show && !showingOverlays) {
-			try {
-				await HomeIndicator.show();
-			}
-			on MissingPluginException {
-				// Might be incompatible platform
-			}
 			await showStatusBar();
 			showingOverlays = true;
 		}
 		else if (!show && showingOverlays) {
-			try {
-				await HomeIndicator.hide();
-			}
-			on MissingPluginException {
-				// Might be incompatible platform
-			}
 			await hideStatusBar();
 			showingOverlays = false;
 		}
@@ -444,6 +433,9 @@ class _GalleryPageState extends State<GalleryPage> {
 			_onPageChanged(index);
 		}
 		else {
+			if (index != currentIndex) {
+				lightHapticFeedback();
+			}
 			_animatingNow = true;
 			_shouldShowPosition.value = true;
 			await pageController.animateToPage(
@@ -465,6 +457,9 @@ class _GalleryPageState extends State<GalleryPage> {
 	}
 
 	void _onPageChanged(int index) async {
+		if (!pageController.activityIsDriven && index != currentIndex) {
+			lightHapticFeedback();
+		}
 		final attachment = widget.attachments[index];
 		currentIndex = index;
 		if (!_animatingNow) {
@@ -602,7 +597,7 @@ class _GalleryPageState extends State<GalleryPage> {
 		final screenWidth = mediaQueryData.size.width;
 		final screenTopViewPadding = mediaQueryData.viewPadding.top;
 		final screenBottomViewPadding = mediaQueryData.viewPadding.bottom;
-		final maxHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && (Persistence.settings.useStatusBarWorkaround ?? false)) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
+		final maxHeight = screenHeight - (_thumbnailSize + 8 + kMinInteractiveDimensionCupertino + ((Settings.featureStatusBarWorkaround && Persistence.settings.useStatusBarWorkaround == true) ? 0 : screenTopViewPadding) + screenBottomViewPadding);
 		final maxRowCount = (maxHeight / (Settings.instance.thumbnailSize * 1.5)).ceil();
 		final squareSize = maxHeight / maxRowCount;
 		final visibleSquaresPerRow = (screenWidth / squareSize).floor();
@@ -899,7 +894,13 @@ class _GalleryPageState extends State<GalleryPage> {
 	@override
 	Widget build(BuildContext context) {
 		final settings = context.watch<Settings>();
-		final layoutInsets = MediaQuery.paddingOf(context);
+		final duo = context.watch<DuoLayout?>();
+		final layoutInsets = MediaQuery.paddingOf(context).copyWith(
+			left: duo?.side == AxisDirection.left ? 0 : null,
+			top: duo?.side == AxisDirection.up ? 0 : null,
+			right: duo?.side == AxisDirection.right ? 0 : null,
+			bottom: Platform.isIOS && widget.updateOverlays ? 0 : null
+		);
 		final zone = widget.zone;
 		final onThreadSelected = widget.onThreadSelected;
 		return ExtendedImageSlidePage(
@@ -1123,7 +1124,9 @@ class _GalleryPageState extends State<GalleryPage> {
 															animation: _getController(attachment),
 															builder: (context, _) => GestureDetector(
 																onTap: _getController(attachment).isFullResolution ? _toggleChrome : () {
+																	lightHapticFeedback();
 																	_getController(attachment).loadFullAttachment().then((x) {
+																		lightHapticFeedback();
 																		if (!mounted) return;
 																		_currentAttachmentChanged.didUpdate();
 																	});
@@ -1599,12 +1602,6 @@ Future<Attachment?> showGalleryPretagged({
 			additionalContextMenuActionsBuilder: additionalContextMenuActionsBuilder,
 		)
 	));
-	try {
-		await HomeIndicator.show();
-	}
-	on MissingPluginException {
-		// Might be incompatible platform
-	}
 	await showStatusBar();
 	return lastSelected;
 }

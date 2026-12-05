@@ -175,7 +175,7 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 							);
 						}
 						else {
-							yield PostLinkSpan(node.attributes['href']!, name: node.text.nonEmptyOrNull);
+							yield PostLinkSpan(node.attributes['href']!, name: node.text.trim().nonEmptyOrNull);
 						}
 					}
 					else if (node.localName == 'strong' || node.localName == 'b') {
@@ -250,10 +250,13 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 					}
 					else if (node.localName == 'p') {
 						if (node.classes.contains('quote')) {
-							yield PostQuoteSpan(PostNodeSpan(visit(node.nodes).toList(growable: false)));
+							yield PostQuoteSpan(PostNodeSpan(visit(node.nodes.trim()).toList(growable: false)));
+						}
+						else if (node.attributes['style'] case final css?) {
+							yield PostCssSpan(PostNodeSpan(visit(node.nodes.trim()).toList(growable: false)), css);
 						}
 						else {
-							yield* visit(node.nodes);
+							yield* visit(node.nodes.trim());
 						}
 						yield const PostLineBreakSpan();
 					}
@@ -325,6 +328,12 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 						yield PostStrikethroughSpan(PostNodeSpan(visit(node.nodes).toList(growable: false)));
 					}
 					else if (node.localName == 'wbr') {
+						// Do nothing
+					}
+					else if (node.localName == 'div') {
+						yield* visit(node.nodes);
+					}
+					else if (node.localName == 'script') {
 						// Do nothing
 					}
 					else {
@@ -738,8 +747,9 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 			cancelToken: cancelToken
 		);
 		final pageDoc = parse(page.data);
+		final form = pageDoc.querySelector('form[name="post"]');
 		final inputs =
-				pageDoc.querySelector('form[name="post"]')
+				form
 				?.querySelectorAll('input[type="text"], input[type="submit"], input[type="hidden"], textarea')
 				?? [];
 		final Map<String, dynamic> fields = {
@@ -820,6 +830,10 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 		else if (captchaSolution is CloudflareTurnstileCaptchaSolution) {
 			fields['cf-turnstile-response'] = captchaSolution.token;
 		}
+		if (form?.attributes['onsubmit']?.contains('doPost') ?? false) {
+			// Lainchan software seems updated, use the better API
+			fields['json_response'] = '1';
+		}
 		await updatePostingFields(post, fields, cancelToken);
 		final response = await client.postUri(
 			Uri.https(sysUrl, '$basePath/post.php'),
@@ -867,6 +881,30 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 				throw HTTPStatusException.fromResponse(response);
 			}
 		}
+		if (response.data case final String str) {
+			try {
+				final id = switch (json.decode(str)) {
+					{'id': num id} => id.toInt(),
+					{'id': String id} => id.tryParseInt,
+					{'error': String error} => throw PostFailedException(error),
+					_ => null
+				};
+				if (id != null) {
+					return PostReceipt(
+						post: post,
+						id: id,
+						password: password,
+						name: post.name ?? '',
+						options: post.options ?? '',
+						time: DateTime.now(),
+						ip: captchaSolution.ip
+					);
+				}
+			}
+			on FormatException {
+				// Not json_response
+			}
+		}
 		final doc = parse(response.data);
 		final ban = doc.querySelector('.ban');
 		if (ban != null) {
@@ -909,15 +947,68 @@ class SiteLainchan extends ImageboardSite with Http304CachingThreadMixin, Http30
 		);
 	}
 
+	Future<void> _modDeletePost(ThreadIdentifier thread, PostDeletionParams params, CancelToken cancelToken, {required bool imageOnly}) async {
+		final savedFields = loginSystem.getSavedLoginFields();
+		if (savedFields == null || !loginSystem.admin) {
+			throw Exception('Tried to delete other user\'s post without admin credentials');
+		}
+		if (!loginSystem.isLoggedIn(Persistence.currentCookies)) {
+			await loginSystem.login(savedFields, cancelToken);
+		}
+		final page = await client.get(
+			_getWebUrl(thread.board, threadId: thread.id, mod: true),
+			options: Options(
+				validateStatus: (x) => true,
+				extra: {
+					kPriority: RequestPriority.interactive
+				}
+			),
+			cancelToken: cancelToken
+		);
+		final pageDoc = parse(page.data);
+		final postElement = pageDoc.getElementById(params.id == thread.id ? 'op_${params.id}' : 'reply_${params.id}');
+		if (postElement == null) {
+			throw Exception('Could not find post to get deletion token');
+		}
+		final deleteText = imageOnly ? '[F]' : '[D]';
+		final deleteElement = postElement.querySelectorAll('.controls a').tryFirstWhere((e) => e.text == deleteText);
+		if (deleteElement == null) {
+			throw Exception('Could not find deletion button on post');
+		}
+		final location = RegExp(r"document\.location='([^']+)'").firstMatch(deleteElement.attributes['onclick'] ?? '')?.group(1);
+		if (location == null) {
+			throw Exception('Could not find deletion link on deletion button');
+		}
+		// For some reason it is GET request...
+		final response = await client.get(
+			'https://$baseUrl$basePath/mod.php$location',
+			options: Options(
+				validateStatus: (x) => true,
+				extra: {
+					kPriority: RequestPriority.interactive
+				}
+			),
+			cancelToken: cancelToken
+		);
+		final responseDoc = parse(response.data);
+		if ((responseDoc.querySelector('title')?.text, responseDoc.querySelector('h2')?.text) case ('Error', String error)) {
+			throw DeletionFailedException(error);
+		}
+	}
+
 	@override
-	Future<void> deletePost(ThreadIdentifier thread, PostReceipt receipt, CaptchaSolution captchaSolution, CancelToken cancelToken, {required bool imageOnly}) async {
+	Future<void> deletePost(ThreadIdentifier thread, PostDeletionParams params, CaptchaSolution captchaSolution, CancelToken cancelToken, {required bool imageOnly}) async {
+		if (params.password.isEmpty) {
+			await _modDeletePost(thread, params, cancelToken, imageOnly: imageOnly);
+			return;
+		}
 		final response = await client.postUri(
 			Uri.https(sysUrl, '$basePath/post.php'),
 			data: FormData.fromMap({
 				'board': thread.board,
-				'delete_${receipt.id}': 'on',
+				'delete_${params.id}': 'on',
 				'delete': 'Delete',
-				'password': receipt.password,
+				'password': params.password,
 				if (imageOnly) 'file': 'on'
 			}),
 			options: Options(
@@ -1132,4 +1223,7 @@ class SiteLainchanLoginSystem extends ImageboardSiteLoginSystem {
 
 	@override
 	bool get hidden => true;
+
+	@override
+	bool get admin => true;
 }

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:chan/pages/selectable_post.dart';
 import 'package:chan/services/android.dart';
 import 'package:chan/services/delete_post.dart';
@@ -12,6 +14,7 @@ import 'package:chan/services/reverse_image_search.dart';
 import 'package:chan/services/share.dart';
 import 'package:chan/services/translation.dart';
 import 'package:chan/services/util.dart';
+import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/cheating_paragraph.dart';
 import 'package:chan/widgets/cupertino_inkwell.dart';
@@ -305,6 +308,8 @@ class PostRow extends StatelessWidget {
 	final double highlight;
 	final Widget? overrideReplyCount;
 	final bool showReplyCount;
+	/// Number of direct children of this row in the current assembled tree, if known.
+	final int? knownTreeChildCount;
 	final bool dim;
 	final bool showPostNumber;
 	final double? largeImageWidth;
@@ -333,6 +338,7 @@ class PostRow extends StatelessWidget {
 		this.baseOptions,
 		this.overrideReplyCount,
 		this.showReplyCount = true,
+		this.knownTreeChildCount,
 		this.dim = false,
 		this.showPostNumber = true,
 		this.largeImageWidth,
@@ -455,7 +461,9 @@ class PostRow extends StatelessWidget {
 		);
 		final isPostHidden = isPostHiddenByThreadState || listFilterReason != null;
 		final cloverStyleRepliesButton = (settings.cloverStyleRepliesButton && replyIds.isNotEmpty && parentZone.style != PostSpanZoneStyle.tree);
-		final showReplyCount = this.showReplyCount && (overrideReplyCount != null || parentZone.style != PostSpanZoneStyle.tree || switch (replyIds) {
+		final showReplyCount = this.showReplyCount && (overrideReplyCount != null || parentZone.style != PostSpanZoneStyle.tree ||
+			// Replies in the other tree still need a button to reach them.
+			(knownTreeChildCount != null && knownTreeChildCount != replyIds.length) || switch (replyIds) {
 			// Don't show reply count for tree + single reply
 			[int _] => false,
 			// Don't show reply count for tree + single reply (no subreplies) + second reply
@@ -465,6 +473,14 @@ class PostRow extends StatelessWidget {
 			// Otherwise show reply count
 			_ => true
 		});
+		int replyCountForPlaceholder = replyIds.length;
+		if (replyIds.isEmpty && post.isThread && post.boardKey == parentZone.boardKey) {
+			final thread = parentZone.findThread(post.threadId);
+			if (thread != null && thread.posts_.length < thread.replyCount) {
+				// Guesstimate, just need to be in same order of magnitude
+				replyCountForPlaceholder = math.min(thread.replyCount, 7 + (0.3 * thread.replyCount).round());
+			}
+		}
 		final replyCountColor = highlightReplyCount ? theme.secondaryColor.shiftHue(90) : theme.secondaryColor;
 		openReplies() {
 			if (replyIds.isNotEmpty) {
@@ -499,7 +515,9 @@ class PostRow extends StatelessWidget {
 										// The post has a parentId
 										post.parentId != null &&
 										// The parentId is not obvious based on context
-										post.parentId != parentZone.stackIds.tryLast
+										post.parentId != parentZone.stackIds.tryLast &&
+										// Skip it for OP
+										post.parentId != post.threadId
 									) ...[
 										PostQuoteLinkSpan(
 											board: latestPost.board,
@@ -541,8 +559,8 @@ class PostRow extends StatelessWidget {
 									padding: const EdgeInsets.only(left: 8, right: 8, top: 8, bottom: 16),
 									child: overrideReplyCount!
 								)
-							) : ((settings.cloverStyleRepliesButton || replyIds.isEmpty) ? null :
-								SizedBox(width: (replyIds.length.numberOfDigitsLinear * 8 * settings.textScale) + 32, height: 44)
+							) : ((settings.cloverStyleRepliesButton || replyCountForPlaceholder == 0) ? null :
+								SizedBox(width: (replyCountForPlaceholder.numberOfDigitsLinear * 8 * settings.textScale) + 32, height: 44)
 							)) : null,
 							overflow: TextOverflow.fade
 						)
@@ -676,7 +694,7 @@ class PostRow extends StatelessWidget {
 																			forceAbsoluteTime: forceAbsoluteTime,
 																			propagatedOnThumbnailTap: baseOptions?.propagateOnThumbnailTap == true ? onThumbnailTap : null,
 																			interactive: allowTappingLinks,
-																			highlightPattern: baseOptions?.highlightPattern
+																			highlightPatterns: baseOptions?.highlightPatterns ?? []
 																		),
 																		if (mouseSettings.supportMouse) ...replyIds.map((id) => PostQuoteLinkSpan(
 																			board: latestPost.board,
@@ -1294,7 +1312,10 @@ class PostRow extends StatelessWidget {
 						post: latestPost.identifier
 					)
 				),
-				if (receipt != null) ...[
+				if (receipt != null || switch (site.loginSystem) {
+					final loginSystem? => loginSystem.admin && loginSystem.getSavedLoginFields() != null,
+					null => false
+				}) ...[
 					if (!latestPost.attachmentDeleted && latestPost.attachments.isNotEmpty) ContextMenuAction(
 						child: Text('Delete ${latestPost.attachments.tryFirst?.type.noun}${latestPost.attachments.length > 1 ? 's' : ''}'),
 						trailingIcon: CupertinoIcons.delete,
@@ -1303,7 +1324,7 @@ class PostRow extends StatelessWidget {
 							context: context,
 							imageboard: context.read<Imageboard>(),
 							thread: latestPost.threadIdentifier,
-							receipt: receipt,
+							params: receipt ?? PostDeletionParams(id: latestPost.id, password: ''),
 							imageOnly: true
 						)
 					),
@@ -1315,7 +1336,7 @@ class PostRow extends StatelessWidget {
 							context: context,
 							imageboard: context.read<Imageboard>(),
 							thread: latestPost.threadIdentifier,
-							receipt: receipt,
+							params: receipt ?? PostDeletionParams(id: latestPost.id, password: ''),
 							imageOnly: false
 						)
 					)

@@ -26,6 +26,7 @@ import 'package:chan/widgets/attachment_thumbnail.dart';
 import 'package:chan/widgets/css_colors.dart';
 import 'package:chan/widgets/cupertino_inkwell.dart';
 import 'package:chan/widgets/imageboard_scope.dart';
+import 'package:chan/widgets/pop_without_animation.dart';
 import 'package:chan/widgets/timed_rebuilder.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/cupertino.dart';
@@ -197,7 +198,11 @@ void showToast({
 			bottom: 114 + padding.bottom,
 			left: 24 + padding.left,
 			right: 24 + padding.right,
-			child: child
+			child: TapRegion(
+				groupId: tabListTapRegionGroup,
+				behavior: HitTestBehavior.translucent,
+				child: child
+			)
 		),
 		child: Container(
 			padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
@@ -222,7 +227,9 @@ void showToast({
 							style: TextStyle(
 								color: theme.primaryColor
 							),
-							textAlign: TextAlign.center
+							textAlign: TextAlign.center,
+							maxLines: 5,
+							overflow: TextOverflow.ellipsis
 						)
 					),
 					if (button != null) ...[
@@ -442,7 +449,7 @@ String formatCount(int count) {
 	return count.toString();
 }
 
-class TransparentRoute<T> extends PageRoute<T> {
+class TransparentRoute<T> extends PageRoute<T> with PopWithoutAnimation<T> {
 	final bool? showAnimations;
 	final bool? showAnimationsForward;
 	TransparentRoute({
@@ -473,7 +480,7 @@ class TransparentRoute<T> extends PageRoute<T> {
 	Duration get transitionDuration => (showAnimationsForward ?? showAnimations ?? Persistence.settings.showAnimations) ? const Duration(milliseconds: 150) : Duration.zero;
 
 	@override
-	Duration get reverseTransitionDuration => (showAnimations ?? Persistence.settings.showAnimations) ? const Duration(milliseconds: 150) : Duration.zero;
+	Duration get normalReverseTransitionDuration => (showAnimations ?? Persistence.settings.showAnimations) ? const Duration(milliseconds: 150) : Duration.zero;
 
 	@override
   Widget buildPage(BuildContext context, Animation<double> animation, Animation<double> secondaryAnimation) {
@@ -496,7 +503,7 @@ class TransparentRoute<T> extends PageRoute<T> {
 	}
 }
 
-class TrulyTransparentRoute<T> extends PageRoute<T> {
+class TrulyTransparentRoute<T> extends PageRoute<T> with PopWithoutAnimation<T> {
 	TrulyTransparentRoute({
 		required this.builder,
 		RouteSettings? settings,
@@ -604,7 +611,7 @@ Future<void> openImageboardTarget(BuildContext context, (Imageboard, BoardThread
 			) : ThreadPage(
 				thread: imageboardTarget.$2.threadIdentifier!,
 				initialPostId: imageboardTarget.$2.postId,
-				initiallyUseArchive: imageboardTarget.$3,
+				initiallyHintArchive: imageboardTarget.$3,
 				boardSemanticId: -1
 			)
 		)
@@ -646,6 +653,7 @@ Future<void> openBrowser(BuildContext context, Uri url, {bool fromShareOne = fal
 		'.gif'
 	].any(url.path.endsWith);
 	if (Persistence.settings.hostsToOpenExternally.any((s) => url.host.endsWith(s))) {
+		lightHapticFeedback();
 		if (!await launchUrl(url, mode: LaunchMode.externalNonBrowserApplication)) {
 			await launchUrlExternally(url);
 		}
@@ -664,6 +672,7 @@ Future<void> openBrowser(BuildContext context, Uri url, {bool fromShareOne = fal
 		}
 	}
 	else if ((isOnMac && !useCooperativeBrowser && imageboardTarget == null && !isMediaLink) || settings.useInternalBrowser == false || (url.scheme != 'http' && url.scheme != 'https')) {
+		lightHapticFeedback();
 		await launchUrlExternally(url);
 	}
 	else if (imageboardTarget != null && !fromShareOne) {
@@ -732,6 +741,7 @@ Future<void> openBrowser(BuildContext context, Uri url, {bool fromShareOne = fal
 			await launchUrlExternally(url);
 		}
 		else {
+			lightHapticFeedback();
 			try {
 				final theme = context.read<SavedTheme>();
 				await ChromeSafariBrowser().open(url: WebUri.uri(url), settings: ChromeSafariBrowserSettings(
@@ -2972,4 +2982,9 @@ class VeryFastSnappingPageScrollPhysics extends ScrollPhysics {
 		duration: const Duration(milliseconds: 150),
 		bounce: 0,
 	);
+}
+
+/// Dummy thing to signal the route handles its own haptics
+mixin HapticRouteMixin<T> on PopupRoute<T> {
+
 }

@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:chan/main.dart';
+import 'package:chan/services/tree_batches.dart';
 import 'package:chan/models/attachment.dart';
 import 'package:chan/models/board.dart';
 import 'package:chan/models/flag.dart';
@@ -260,6 +261,7 @@ class Persistence extends ChangeNotifier {
 	static const permanentAttachmentsDir = 'permanent_attachments';
 	static const fontsDir = 'ttf';
 	static late final DateTime appLaunchTime;
+	static DateTime lastAppUseTime = DateTime(2000);
 	static (String?, ThreadIdentifier?)? _threadIdToBumpInHistory;
 
 	static Future<Box<T>> _openBoxWithBackup<T>(String name, {
@@ -681,6 +683,12 @@ class Persistence extends ChangeNotifier {
 			if (e.value case PersistentThreadState state) {
 				_sharedThreadStateStream.add(state);
 			}
+		});
+		lastAppUseTime = sharedThreadStateBox.values.fold(appLaunchTime.subtract(const Duration(seconds: 1)), (d, s) {
+			if (s.lastOpenedTime.isBefore(d)) {
+				return s.lastOpenedTime;
+			}
+			return d;
 		});
 		_startBoxBackupTimer(sharedThreadStateBox, sharedThreadStatesBoxName);
 		_startBoxBackupTimer(sharedBoardsBox, sharedBoardsBoxName);
@@ -1192,7 +1200,6 @@ class Persistence extends ChangeNotifier {
 					newTs.board = ts._deprecatedThread?.board ?? '';
 					newTs.id = ts._deprecatedThread?.id ?? 0;
 					setCachedThread(imageboardKey, newTs.board, newTs.id, ts._deprecatedThread);
-					newTs.useArchive = ts.useArchive;
 					newTs.postsMarkedAsYou = ts.postsMarkedAsYou;
 					newTs.hiddenPostIds = ts.hiddenPostIds;
 					newTs.deprecatedDraftReply = ts.deprecatedDraftReply;
@@ -1532,7 +1539,7 @@ class Persistence extends ChangeNotifier {
 	}
 
 	Future<void> storeBoards(List<ImageboardBoard> newBoards) async {
-		final deadline = DateTime.now().subtract(const Duration(days: 3));
+		final deadline = lastAppUseTime.subtract(const Duration(days: 14));
 		for (final k in sharedBoardsBox.keys) {
 			if (k is! String || !k.startsWith('$imageboardKey/')) {
 				continue;
@@ -1599,7 +1606,7 @@ class Persistence extends ChangeNotifier {
 			};
 			await jar.deleteAll();
 			for (final imageboard in ImageboardRegistry.instance.imageboardsIncludingDev) {
-				imageboard.site.loginSystem?.didClearCookies(jar);
+				imageboard.site.didClearCookies(jar);
 			}
 			showToast(
 				context: ImageboardRegistry.instance.context!,
@@ -1758,7 +1765,58 @@ class TreePathListMerger extends FieldMerger<List<List<int>>> {
 	}
 }
 
-@HiveType(typeId: 3)
+// These are positional batches, so merging lists by union would change their
+// meaning. Merge the whole list, comparing the contents of the efficient sets.
+class TreeBatchOverridesMerger extends FieldMerger<List<EfficientlyStoredIntSet>> {
+	const TreeBatchOverridesMerger();
+
+	@override
+	bool merge(MergerController<List<EfficientlyStoredIntSet>> merger,
+			List<EfficientlyStoredIntSet> yours, List<EfficientlyStoredIntSet> theirs,
+			List<EfficientlyStoredIntSet>? base) {
+		if (treeBatchOverridesEqual(yours.map((batch) => batch.data), theirs.map((batch) => batch.data))) {
+			return true;
+		}
+		if (!merger.canWrite) return false;
+		if (base != null && treeBatchOverridesEqual(theirs.map((batch) => batch.data), base.map((batch) => batch.data))) {
+			merger.writeTheirs([for (final batch in yours) EfficientlyStoredIntSet(batch.data.toSet())]);
+		}
+		else if (base != null && treeBatchOverridesEqual(yours.map((batch) => batch.data), base.map((batch) => batch.data))) {
+			merger.writeYours([for (final batch in theirs) EfficientlyStoredIntSet(batch.data.toSet())]);
+		}
+		else {
+			merger.reportSelfConflict();
+		}
+		return true;
+	}
+}
+
+void _readHookPersistentThreadStateFields(List<dynamic> fields) {
+	// Migrate the single boundary between old and new replies.
+	fields[PersistentThreadStateFields.kTreeBatchBoundaries] ??= <int>[];
+	if (fields[PersistentThreadStateFields.kTreeBatchBoundaries] case final int boundary) {
+		fields[PersistentThreadStateFields.kTreeBatchBoundaries] = <int>[boundary];
+	}
+	final boundaryCount = (fields[PersistentThreadStateFields.kTreeBatchBoundaries] as List).length;
+	fields[PersistentThreadStateFields.kTreeBatchOverrides] ??= <EfficientlyStoredIntSet>[];
+	// First convert the shipped single set to the unshipped list format.
+	if (fields[PersistentThreadStateFields.kTreeBatchOverrides] case final EfficientlyStoredIntSet legacyOverrides) {
+		fields[PersistentThreadStateFields.kTreeBatchOverrides] = <EfficientlyStoredIntSet>[
+			legacyOverrides
+		];
+	}
+	if (fields[PersistentThreadStateFields.kTreeBatchOverrides] case final List batches when batches.length <= boundaryCount) {
+		// Unshipped lists omitted batch 0. New lists always include
+		// all batches, including the open one, so their lengths distinguish them.
+		fields[PersistentThreadStateFields.kTreeBatchOverrides] = <EfficientlyStoredIntSet>[
+			EfficientlyStoredIntSet({}),
+			...batches.cast<EfficientlyStoredIntSet>(),
+			for (int i = batches.length; i < boundaryCount; i++) EfficientlyStoredIntSet({})
+		];
+	}
+}
+
+@HiveType(typeId: 3, readHook: _readHookPersistentThreadStateFields)
 
 class PersistentThreadState extends EasyListenable with HiveObjectMixin implements Filterable, ValueListenable<PersistentThreadState> {
 	@HiveField(0)
@@ -1775,7 +1833,7 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 	@HiveField(4)
 	Thread? _deprecatedThread;
 	@HiveField(5)
-	bool useArchive = false;
+	bool deprecatedUseArchive = false;
 	@HiveField(7, defaultValue: <int>[], merger: SetLikePrimitiveListMerger<int>())
 	List<int> postsMarkedAsYou = [];
 	@HiveField(8, defaultValue: <int>[], merger: SetLikePrimitiveListMerger<int>())
@@ -1821,14 +1879,20 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 	List<int> overrideShowPostIds = [];
 	@HiveField(29)
 	String? deprecatedReplyOptions;
-	@HiveField(30)
-	int? treeSplitId;
+	/// Inclusive ends of sealed arrival batches. The last entry is also the
+	/// watermark separating existing posts from future arrivals: [maxPostId]
+	/// means all existing posts belong to the old tree, with no internal splits.
+	/// Empty means no batch has been exposed yet. Equal ends allow stub-only batches.
+	@HiveField(30, defaultValue: <int>[], merger: ListEqualsMerger<int>())
+	List<int> treeBatchBoundaries = [];
 	@HiveField(31)
 	DraftPost? draft;
 	@HiveField(32)
 	String? translatedTitle;
-	@HiveField(33)
-	final EfficientlyStoredIntSet upgradedStubPostIds;
+	/// Destination overrides: element i assigns IDs to batch i, including batch 0.
+	/// Always has treeBatchBoundaries.length + 1 sets, including empty ones.
+	@HiveField(33, merger: TreeBatchOverridesMerger())
+	List<EfficientlyStoredIntSet> treeBatchOverrides;
 
 	Imageboard? get imageboard => ImageboardRegistry.instance.getImageboard(imageboardKey);
 
@@ -1845,12 +1909,24 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 		this.postSortingMethod,
 		EfficientlyStoredIntSet? postIdsToStartRepliesAtBottom,
 		this.draft,
-		EfficientlyStoredIntSet? upgradedStubPostIds
+		List<EfficientlyStoredIntSet>? treeBatchOverrides
 	}) : lastOpenedTime = DateTime.now(),
 	     unseenPostIds = unseenPostIds ?? EfficientlyStoredIntSet({}),
 			 postIdsToStartRepliesAtBottom = postIdsToStartRepliesAtBottom ?? EfficientlyStoredIntSet({}),
-			 upgradedStubPostIds = upgradedStubPostIds ?? EfficientlyStoredIntSet({}) {
+			 treeBatchOverrides = treeBatchOverrides == null || treeBatchOverrides.isEmpty
+				? [EfficientlyStoredIntSet({})]
+				: treeBatchOverrides {
 		Settings.instance.filterListenable.addListener(_onGlobalFilterUpdate);
+	}
+
+	/// Record a late-loaded body once, whether its previous state was a stub or
+	/// entirely missing. The arriving batch stays open until exposed in the list.
+	bool recordTreeLateArrival(int postId) {
+		if (treeBatchBoundaries.isEmpty || postId > treeBatchBoundaries.last ||
+				treeBatchOverrides.any((batch) => batch.data.contains(postId))) {
+			return false;
+		}
+		return treeBatchOverrides[treeBatchBoundaries.length].data.add(postId);
 	}
 
 	@override
@@ -1915,7 +1991,6 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 	Thread? get thread => _thread;
 	set thread(Thread? newThread) {
 		final oldThread = _thread;
-		final treeSplitId = this.treeSplitId;
 		if (newThread != oldThread) {
 			bool needToSave = false;
 			if (oldThread != null && newThread != null) {
@@ -1924,11 +1999,11 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 						post.id: post
 				};
 				for (final p in newThread.posts_) {
-					if (oldPosts[p.id]?.isStub != p.isStub && !youIds.contains(p.id)) {
-						if (treeSplitId != null && p.id <= treeSplitId) {
-							needToSave |= upgradedStubPostIds.data.add(p.id);
+					if (!p.isStub && oldPosts[p.id]?.isStub != false) {
+						needToSave |= recordTreeLateArrival(p.id);
+						if (!youIds.contains(p.id)) {
+							needToSave |= unseenPostIds.data.add(p.id);
 						}
-						needToSave |= unseenPostIds.data.add(p.id);
 					}
 					else if (oldPosts[p.id]?.edited != p.edited) {
 						needToSave |= unseenPostIds.data.add(p.id);
@@ -2056,7 +2131,7 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 	}
 
 	@override
-	String toString() => 'PersistentThreadState(key: $boxKey, lastSeenPostId: $lastSeenPostId, receipts: $receipts, lastOpenedTime: $lastOpenedTime, savedTime: $savedTime, useArchive: $useArchive, showInHistory: $showInHistory)';
+	String toString() => 'PersistentThreadState(key: $boxKey, lastSeenPostId: $lastSeenPostId, receipts: $receipts, lastOpenedTime: $lastOpenedTime, savedTime: $savedTime, showInHistory: $showInHistory)';
 
 	@override
 	@HiveField(19, defaultValue: '')
@@ -2224,9 +2299,11 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 }
 
 @HiveType(typeId: 4)
-class PostReceipt {
+class PostReceipt implements PostDeletionParams {
+	@override
 	@HiveField(0)
 	final String password;
+	@override
 	@HiveField(1)
 	final int id;
 	@HiveField(2, defaultValue: '')
@@ -2390,7 +2467,9 @@ class PersistentBrowserTab extends EasyListenable {
 	// Do not persist
 	final Map<ThreadIdentifier, int> initialPostId = {};
 	// Do not persist
-	final Map<ThreadIdentifier, String> initiallyUseArchive = {};
+	final Map<ThreadIdentifier, String> initiallyHintArchive = {};
+	// Do not persist
+	final Map<ThreadIdentifier, String> initiallyForceArchive = {};
 	// Do not persist
 	final tabKey = GlobalKey(debugLabel: 'PersistentBrowserTab.tabKey');
 	// Do not persist
@@ -2420,6 +2499,8 @@ class PersistentBrowserTab extends EasyListenable {
 	String id;
 	@HiveField(11)
 	DraftPost? draft;
+	@HiveField(12, defaultValue: null)
+	String? openerTabId;
 
 	PersistentBrowserTab({
 		this.board,
@@ -2433,7 +2514,8 @@ class PersistentBrowserTab extends EasyListenable {
 		this.catalogVariant,
 		this.incognito = false,
 		String id = '',
-		this.draft
+		this.draft,
+		this.openerTabId
 	}) : id = id.isEmpty ? const Uuid().v4() : id;
 
 	IncognitoPersistence? incognitoPersistence;
@@ -2687,12 +2769,14 @@ class EfficientlyStoredIntSetAdapter extends TypeAdapter<EfficientlyStoredIntSet
 
   @override
   EfficientlyStoredIntSet read(BinaryReader reader) {
-    final intWidth = reader.readByte();
+    final format = reader.readByte();
+		final exactInts = format & 0x80 != 0;
+		final intWidth = format & 0x7f;
 		if (intWidth == 0) {
 			return EfficientlyStoredIntSet({});
 		}
 		final numDiffs = reader.readWord();
-		final diffBase = reader.readInt();
+		final diffBase = exactInts ? reader.readInt64() : reader.readInt();
 		final out = List.filled(numDiffs + 1, 0, growable: false);
 		out[numDiffs] = diffBase;
 		if (intWidth == 2) {
@@ -2707,7 +2791,7 @@ class EfficientlyStoredIntSetAdapter extends TypeAdapter<EfficientlyStoredIntSet
 		}
 		else if (intWidth == 8) {
 			for (int i = 0; i < numDiffs; i++) {
-				out[i] = diffBase + reader.readInt();
+				out[i] = diffBase + (exactInts ? reader.readInt64() : reader.readInt());
 			}
 		}
 		else {
@@ -2734,9 +2818,10 @@ class EfficientlyStoredIntSetAdapter extends TypeAdapter<EfficientlyStoredIntSet
 		else {
 			intWidth = 8;
 		}
-		writer.writeByte(intWidth);
+		// High bit versions the base and wide differences as exact int64 values.
+		writer.writeByte(0x80 | intWidth);
 		writer.writeWord(diffs.length);
-		writer.writeInt(sorted.first);
+		writer.writeInt64(sorted.first);
 		if (intWidth == 2) {
 			for (final diff in diffs) {
 				writer.writeWord(diff);
@@ -2749,7 +2834,7 @@ class EfficientlyStoredIntSetAdapter extends TypeAdapter<EfficientlyStoredIntSet
 		}
 		else if (intWidth == 8) {
 			for (final diff in diffs) {
-				writer.writeInt(diff);
+				writer.writeInt64(diff);
 			}
 		}
   }

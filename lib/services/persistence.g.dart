@@ -134,15 +134,17 @@ class PersistentThreadStateFields {
     fieldName: '_deprecatedThread',
     merger: NullableMerger(AdaptedMerger(ThreadAdapter.kTypeId)),
   );
-  static bool getUseArchive(PersistentThreadState x) => x.useArchive;
-  static void setUseArchive(PersistentThreadState x, bool v) =>
-      x.useArchive = v;
-  static const int kUseArchive = 5;
-  static const useArchive = HiveFieldAdapter<PersistentThreadState, bool>(
-    getter: getUseArchive,
-    setter: setUseArchive,
-    fieldNumber: kUseArchive,
-    fieldName: 'useArchive',
+  static bool getDeprecatedUseArchive(PersistentThreadState x) =>
+      x.deprecatedUseArchive;
+  static void setDeprecatedUseArchive(PersistentThreadState x, bool v) =>
+      x.deprecatedUseArchive = v;
+  static const int kDeprecatedUseArchive = 5;
+  static const deprecatedUseArchive =
+      HiveFieldAdapter<PersistentThreadState, bool>(
+    getter: getDeprecatedUseArchive,
+    setter: setDeprecatedUseArchive,
+    fieldNumber: kDeprecatedUseArchive,
+    fieldName: 'deprecatedUseArchive',
     merger: PrimitiveMerger(),
   );
   static List<int> getPostsMarkedAsYou(PersistentThreadState x) =>
@@ -406,16 +408,18 @@ class PersistentThreadStateFields {
     fieldName: 'deprecatedReplyOptions',
     merger: PrimitiveMerger(),
   );
-  static int? getTreeSplitId(PersistentThreadState x) => x.treeSplitId;
-  static void setTreeSplitId(PersistentThreadState x, int? v) =>
-      x.treeSplitId = v;
-  static const int kTreeSplitId = 30;
-  static const treeSplitId = HiveFieldAdapter<PersistentThreadState, int?>(
-    getter: getTreeSplitId,
-    setter: setTreeSplitId,
-    fieldNumber: kTreeSplitId,
-    fieldName: 'treeSplitId',
-    merger: PrimitiveMerger(),
+  static List<int> getTreeBatchBoundaries(PersistentThreadState x) =>
+      x.treeBatchBoundaries;
+  static void setTreeBatchBoundaries(PersistentThreadState x, List<int> v) =>
+      x.treeBatchBoundaries = v;
+  static const int kTreeBatchBoundaries = 30;
+  static const treeBatchBoundaries =
+      HiveFieldAdapter<PersistentThreadState, List<int>>(
+    getter: getTreeBatchBoundaries,
+    setter: setTreeBatchBoundaries,
+    fieldNumber: kTreeBatchBoundaries,
+    fieldName: 'treeBatchBoundaries',
+    merger: ListEqualsMerger<int>(),
   );
   static DraftPost? getDraft(PersistentThreadState x) => x.draft;
   static void setDraft(PersistentThreadState x, DraftPost? v) => x.draft = v;
@@ -440,16 +444,20 @@ class PersistentThreadStateFields {
     fieldName: 'translatedTitle',
     merger: PrimitiveMerger(),
   );
-  static EfficientlyStoredIntSet getUpgradedStubPostIds(
+  static List<EfficientlyStoredIntSet> getTreeBatchOverrides(
           PersistentThreadState x) =>
-      x.upgradedStubPostIds;
-  static const int kUpgradedStubPostIds = 33;
-  static const upgradedStubPostIds =
-      ReadOnlyHiveFieldAdapter<PersistentThreadState, EfficientlyStoredIntSet>(
-    getter: getUpgradedStubPostIds,
-    fieldNumber: kUpgradedStubPostIds,
-    fieldName: 'upgradedStubPostIds',
-    merger: AdaptedMerger(EfficientlyStoredIntSetAdapter.kTypeId),
+      x.treeBatchOverrides;
+  static void setTreeBatchOverrides(
+          PersistentThreadState x, List<EfficientlyStoredIntSet> v) =>
+      x.treeBatchOverrides = v;
+  static const int kTreeBatchOverrides = 33;
+  static const treeBatchOverrides =
+      HiveFieldAdapter<PersistentThreadState, List<EfficientlyStoredIntSet>>(
+    getter: getTreeBatchOverrides,
+    setter: setTreeBatchOverrides,
+    fieldNumber: kTreeBatchOverrides,
+    fieldName: 'treeBatchOverrides',
+    merger: TreeBatchOverridesMerger(),
   );
   static String getBoard(PersistentThreadState x) => x.board;
   static void setBoard(PersistentThreadState x, String v) => x.board = v;
@@ -489,7 +497,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
     6: PersistentThreadStateFields.savedTime,
     3: PersistentThreadStateFields.receipts,
     4: PersistentThreadStateFields._deprecatedThread,
-    5: PersistentThreadStateFields.useArchive,
+    5: PersistentThreadStateFields.deprecatedUseArchive,
     7: PersistentThreadStateFields.postsMarkedAsYou,
     8: PersistentThreadStateFields.hiddenPostIds,
     9: PersistentThreadStateFields.deprecatedDraftReply,
@@ -511,10 +519,10 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
     27: PersistentThreadStateFields.postIdsToStartRepliesAtBottom,
     28: PersistentThreadStateFields.overrideShowPostIds,
     29: PersistentThreadStateFields.deprecatedReplyOptions,
-    30: PersistentThreadStateFields.treeSplitId,
+    30: PersistentThreadStateFields.treeBatchBoundaries,
     31: PersistentThreadStateFields.draft,
     32: PersistentThreadStateFields.translatedTitle,
-    33: PersistentThreadStateFields.upgradedStubPostIds,
+    33: PersistentThreadStateFields.treeBatchOverrides,
     19: PersistentThreadStateFields.board,
     20: PersistentThreadStateFields.id
   };
@@ -535,6 +543,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
     fields[21] = <int, int>{};
     fields[22] = true;
     fields[28] = <int>[];
+    fields[30] = <int>[];
     fields[19] = '';
     fields[20] = 0;
     for (int i = 0; i < numOfFields; i++) {
@@ -544,6 +553,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
         fields[fieldId] = value;
       }
     }
+    _readHookPersistentThreadStateFields(fields);
     return PersistentThreadState(
       imageboardKey: fields[18] as String,
       board: fields[19] as String,
@@ -553,14 +563,15 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
       postSortingMethod: fields[26] as PostSortingMethod?,
       postIdsToStartRepliesAtBottom: fields[27] as EfficientlyStoredIntSet?,
       draft: fields[31] as DraftPost?,
-      upgradedStubPostIds: fields[33] as EfficientlyStoredIntSet?,
+      treeBatchOverrides:
+          (fields[33] as List?)?.cast<EfficientlyStoredIntSet>(),
     )
       ..lastSeenPostId = fields[0] as int?
       ..lastOpenedTime = fields[1] as DateTime
       ..savedTime = fields[6] as DateTime?
       ..receipts = (fields[3] as List).cast<PostReceipt>()
       .._deprecatedThread = fields[4] as Thread?
-      ..useArchive = fields[5] as bool
+      ..deprecatedUseArchive = fields[5] as bool
       ..postsMarkedAsYou = (fields[7] as List).cast<int>()
       ..hiddenPostIds = (fields[8] as List).cast<int>()
       ..deprecatedDraftReply = fields[9] as String?
@@ -579,7 +590,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
       ..firstVisiblePostAlignment = fields[25] as double?
       ..overrideShowPostIds = (fields[28] as List).cast<int>()
       ..deprecatedReplyOptions = fields[29] as String?
-      ..treeSplitId = fields[30] as int?
+      ..treeBatchBoundaries = (fields[30] as List).cast<int>()
       ..translatedTitle = fields[32] as String?;
   }
 
@@ -598,7 +609,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
       ..writeByte(4)
       ..write(obj._deprecatedThread)
       ..writeByte(5)
-      ..write(obj.useArchive)
+      ..write(obj.deprecatedUseArchive)
       ..writeByte(7)
       ..write(obj.postsMarkedAsYou)
       ..writeByte(8)
@@ -642,13 +653,13 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
       ..writeByte(29)
       ..write(obj.deprecatedReplyOptions)
       ..writeByte(30)
-      ..write(obj.treeSplitId)
+      ..write(obj.treeBatchBoundaries)
       ..writeByte(31)
       ..write(obj.draft)
       ..writeByte(32)
       ..write(obj.translatedTitle)
       ..writeByte(33)
-      ..write(obj.upgradedStubPostIds)
+      ..write(obj.treeBatchOverrides)
       ..writeByte(19)
       ..write(obj.board)
       ..writeByte(20)
@@ -1163,6 +1174,17 @@ class PersistentBrowserTabFields {
     fieldName: 'draft',
     merger: NullableMerger(AdaptedMerger(DraftPostAdapter.kTypeId)),
   );
+  static String? getOpenerTabId(PersistentBrowserTab x) => x.openerTabId;
+  static void setOpenerTabId(PersistentBrowserTab x, String? v) =>
+      x.openerTabId = v;
+  static const int kOpenerTabId = 12;
+  static const openerTabId = HiveFieldAdapter<PersistentBrowserTab, String?>(
+    getter: getOpenerTabId,
+    setter: setOpenerTabId,
+    fieldNumber: kOpenerTabId,
+    fieldName: 'openerTabId',
+    merger: PrimitiveMerger(),
+  );
 }
 
 class PersistentBrowserTabAdapter extends TypeAdapter<PersistentBrowserTab> {
@@ -1187,13 +1209,14 @@ class PersistentBrowserTabAdapter extends TypeAdapter<PersistentBrowserTab> {
     8: PersistentBrowserTabFields.catalogVariant,
     9: PersistentBrowserTabFields.incognito,
     10: PersistentBrowserTabFields.id,
-    11: PersistentBrowserTabFields.draft
+    11: PersistentBrowserTabFields.draft,
+    12: PersistentBrowserTabFields.openerTabId
   };
 
   @override
   PersistentBrowserTab read(BinaryReader reader) {
     final numOfFields = reader.readByte();
-    final List<dynamic> fields = List.filled(12, null);
+    final List<dynamic> fields = List.filled(13, null);
     fields[9] = false;
     fields[10] = '';
     for (int i = 0; i < numOfFields; i++) {
@@ -1217,13 +1240,14 @@ class PersistentBrowserTabAdapter extends TypeAdapter<PersistentBrowserTab> {
       incognito: fields[9] as bool,
       id: fields[10] as String,
       draft: fields[11] as DraftPost?,
+      openerTabId: fields[12] as String?,
     );
   }
 
   @override
   void write(BinaryWriter writer, PersistentBrowserTab obj) {
     writer
-      ..writeByte(12)
+      ..writeByte(13)
       ..writeByte(0)
       ..write(obj.board)
       ..writeByte(1)
@@ -1247,7 +1271,9 @@ class PersistentBrowserTabAdapter extends TypeAdapter<PersistentBrowserTab> {
       ..writeByte(10)
       ..write(obj.id)
       ..writeByte(11)
-      ..write(obj.draft);
+      ..write(obj.draft)
+      ..writeByte(12)
+      ..write(obj.openerTabId);
   }
 
   @override

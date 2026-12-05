@@ -3316,7 +3316,7 @@ class Settings extends ChangeNotifier {
 		}
 	}
 
-	static const featureStatusBarWorkaround = true;
+	static final featureStatusBarWorkaround = Platform.isAndroid;
 	static const featureWebmTranscodingForPlayback = false;
 	static const featureDumpData = false;
 

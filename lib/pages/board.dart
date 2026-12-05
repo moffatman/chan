@@ -333,6 +333,7 @@ class BoardPage extends StatefulWidget {
 	final PersistentBrowserTab? tab;
 	final ImageboardBoard? initialBoard;
 	final bool allowChangingBoard;
+	final bool autoSelectBoard;
 	final ValueChanged<ImageboardScoped<ImageboardBoard>>? onBoardChanged;
 	final ValueChanged<ThreadIdentifier>? onThreadSelected;
 	final bool Function(BuildContext, ThreadIdentifier)? isThreadSelected;
@@ -342,6 +343,7 @@ class BoardPage extends StatefulWidget {
 		required this.initialBoard,
 		this.tab,
 		this.allowChangingBoard = true,
+		this.autoSelectBoard = true,
 		this.onBoardChanged,
 		this.onThreadSelected,
 		this.isThreadSelected,
@@ -377,7 +379,7 @@ class BoardPageState extends State<BoardPage> {
 		_listController = RefreshableListController();
 		_variant = widget.tab?.catalogVariant;
 		board = widget.initialBoard;
-		if (board == null) {
+		if (board == null && widget.autoSelectBoard) {
 			SchedulerBinding.instance.addPostFrameCallback((_) => _selectBoard());
 		}
 		ThreadIdentifier? selectedThread;
@@ -395,7 +397,7 @@ class BoardPageState extends State<BoardPage> {
 				_loadCompleter = Completer<void>()
 					..future.then((_) async {
 						try {
-							await _listController.animateTo((t) => t.identifier == selectedThread, alignment: 1.0);
+							await _listController.animateTo((t) => t.identifier == selectedThread, alignment: 0.5);
 						}
 						on ItemNotFoundException {
 							// Ignore, the thread must not be in catalog
@@ -410,7 +412,8 @@ class BoardPageState extends State<BoardPage> {
 	Future<void> _selectBoard() async {
 		final newBoard = await Navigator.of(context).push<ImageboardScoped<ImageboardBoard>>(TransparentRoute(
 			builder: (ctx) => BoardSwitcherPage(
-				initialImageboardKey: context.read<Imageboard?>()?.key
+				initialImageboardKey: context.read<Imageboard?>()?.key,
+				initialBoardName: board?.name
 			)
 		));
 		if (newBoard != null) {
@@ -1174,7 +1177,7 @@ class BoardPageState extends State<BoardPage> {
 							);
 						},
 						baseOptions: PostSpanRenderOptions(
-							highlightPattern: options.queryPattern
+							highlightPatterns: options.highlightPatterns
 						)
 					),
 					onTap: () => _onThreadSelected(thread.identifier)
@@ -1228,10 +1231,12 @@ class BoardPageState extends State<BoardPage> {
 		];
 		final radius = settings.materialStyle ? const Radius.circular(4) : const Radius.circular(8);
 		List<Thread>? initialList;
+		DateTime? initialListTime;
 		if (_lastCatalogUpdateTime == null && !(kDebugMode && Navigator.of(context).userGestureInProgress)) {
 			final catalog = site?.getCatalogFromCatalogCache(board?.name, variant: variant);
 			if (catalog != null) {
 				initialList = catalog.threads.values.toList();
+				initialListTime = catalog.fetchedTime;
 				_lastCatalogUpdateTime = catalog.fetchedTime;
 				Future.delayed(const Duration(milliseconds: 100), () {
 					if (!mounted) return;
@@ -1249,35 +1254,28 @@ class BoardPageState extends State<BoardPage> {
 					dimWhenDisabled: false,
 					icon: DefaultTextStyle.merge(
 						style: CommonTextStyles.w600,
-						child: Wrap(
-							alignment: WrapAlignment.center,
-							crossAxisAlignment: WrapCrossAlignment.center,
-							children: [
-								Row(
-									mainAxisSize: MainAxisSize.min,
-									children: [
-										if (context.read<PersistentBrowserTab?>()?.incognito ?? false) ...[
-											const Icon(CupertinoIcons.eyeglasses),
+						child: FittedBox(
+							fit: BoxFit.contain,
+							child: Row(
+								mainAxisSize: MainAxisSize.min,
+								crossAxisAlignment: CrossAxisAlignment.center,
+								children: [
+									if (context.read<PersistentBrowserTab?>()?.incognito ?? false) ...[
+										const Icon(CupertinoIcons.eyeglasses),
+										const Text(' ')
+									],
+									if (imageboard != null) ...[
+										if (ImageboardRegistry.instance.count > 1) ...[
+											ImageboardIcon(
+												boardName: board?.name
+											),
 											const Text(' ')
-										],
-										if (imageboard != null) ...[
-											if (ImageboardRegistry.instance.count > 1) ...[
-												ImageboardIcon(
-													boardName: board?.name
-												),
-												const Text(' ')
-											]
 										]
-									]
-								),
-								Row(
-									mainAxisSize: MainAxisSize.min,
-									children: [
-										Flexible(child: AutoSizeText(navigationBarBoardName, minFontSize: 9, maxLines: 1)),
-										if (widget.allowChangingBoard) const Icon(Icons.arrow_drop_down)
-									]
-								)
-							]
+									],
+									Flexible(child: AutoSizeText(navigationBarBoardName, minFontSize: 9, maxLines: 1)),
+									if (widget.allowChangingBoard) const Icon(Icons.arrow_drop_down)
+								]
+							)
 						)
 					)
 				),
@@ -1520,6 +1518,7 @@ class BoardPageState extends State<BoardPage> {
 												) : null,
 												controller: _listController,
 												initialList: initialList,
+												initialListTime: initialListTime,
 												listUpdater: (options) async {
 													final catalog = (await site.getCatalog(
 														board!.name,

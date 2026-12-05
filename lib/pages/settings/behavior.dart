@@ -387,7 +387,8 @@ final behaviorSettings = [
 	const SwitchSettingWidget(
 		description: 'Haptic feedback',
 		icon: Icons.vibration,
-		setting: Settings.useHapticFeedbackSetting
+		setting: Settings.useHapticFeedbackSetting,
+		keywords: ['vibrate', 'vibration']
 	),
 	if (Platform.isAndroid) const SwitchSettingWidget(
 		description: 'Incognito keyboard',
@@ -571,6 +572,7 @@ final behaviorSettings = [
 			final newBoard = await Navigator.of(context).push<ImageboardScoped<ImageboardBoard>>(TransparentRoute(
 				builder: (ctx) => BoardSwitcherPage(
 					initialImageboardKey: currentHome.$1,
+					initialBoardName: currentHome.$2,
 					allowPickingWholeSites: true
 				)
 			));

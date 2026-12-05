@@ -49,7 +49,7 @@ class Thread extends HiveObject implements Filterable {
 	final String board;
 	BoardKey get boardKey => ImageboardBoard.getKey(board);
 	@HiveField(8)
-	final String? title;
+	String? title;
 	@override
 	@HiveField(9)
 	bool isSticky;
@@ -74,8 +74,6 @@ class Thread extends HiveObject implements Filterable {
 	String? archiveName;
 	@HiveField(19, isOptimized: true)
 	ImageboardPoll? poll;
-	@HiveField(20, isOptimized: true, defaultValue: false)
-	bool isEndless;
 	@HiveField(21, isOptimized: true)
 	DateTime? lastUpdatedTime;
 	@HiveField(22, isOptimized: true, defaultValue: false)
@@ -104,7 +102,6 @@ class Thread extends HiveObject implements Filterable {
 		this.suggestedVariant,
 		this.poll,
 		this.archiveName,
-		this.isEndless = false,
 		this.lastUpdatedTime,
 		this.isLocked = false,
 		this.isNsfw = false,
@@ -313,6 +310,7 @@ class Thread extends HiveObject implements Filterable {
 						if (postToReplace.id == id) {
 							// Try to fix up Thread
 							attachments = newChild.attachments_;
+							title = oldThread?.title ?? title;
 							isDeleted = true;
 						}
 					}
@@ -570,6 +568,7 @@ class BoardThreadOrPostIdentifier {
 	BoardThreadOrPostIdentifier(String board, [this.threadId, this.postId]) : board = intern(board);
 	@override
 	String toString() => '/$board/$threadId/$postId';
+	ThreadOrPostIdentifier? get threadOrPostIdentifier => threadId == null ? null : ThreadOrPostIdentifier(board, threadId!, postId);
 	ThreadIdentifier? get threadIdentifier => threadId == null ? null : ThreadIdentifier(board, threadId!);
 	PostIdentifier? get postIdentifier => threadId == null ?
 																					null :
@@ -670,7 +669,6 @@ class ThreadTail {
 			suggestedVariant: oldThread.suggestedVariant,
 			poll: oldThread.poll,
 			archiveName: oldThread.archiveName,
-			isEndless: oldThread.isEndless,
 			lastUpdatedTime: lastUpdatedTime,
 			isLocked: isLocked,
 			isNsfw: oldThread.isNsfw,

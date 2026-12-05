@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:chan/models/flag.dart';
-import 'package:chan/models/parent_and_child.dart';
 import 'package:chan/models/search.dart';
 import 'package:chan/pages/cookie_browser.dart';
 import 'package:chan/services/cloudflare.dart';
@@ -27,6 +26,7 @@ import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/sites/util.dart';
 import 'package:chan/util.dart';
 import 'package:chan/widgets/post_spans.dart';
+import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -233,9 +233,8 @@ class _LooseHeaderSyntax extends markdown.BlockSyntax {
 const _loginFieldRedGifsTokenKey = '_rgt';
 
 class SiteRedditBlockedException extends ExtendedException {
-	final Uri url;
 	final Imageboard? imageboard;
-	SiteRedditBlockedException(this.imageboard, this.url);
+	SiteRedditBlockedException(this.imageboard);
 
 	@override
 	Map<String, FutureOr<void> Function(BuildContext)> get remedies => {
@@ -246,7 +245,7 @@ class SiteRedditBlockedException extends ExtendedException {
 	bool get isReportable => false;
 
 	@override
-	String toString() => 'Blocked by Reddit: $url';
+	String toString() => 'Blocked by Reddit';
 }
 
 const _kBypassLock = '_bypass_redidt_lock';
@@ -282,6 +281,10 @@ class _SiteRedditInterceptor extends InterceptorBase {
 				return;
 			}
 			final path = response.requestOptions.uri.path;
+			if (path == '/api/morechildren') {
+				// Don't bother, it seems to always fail
+				throw SiteRedditBlockedException(parent.imageboard);
+			}
 			final uri = path.endsWith('.json') ?
 				response.requestOptions.uri.replace(
 					path: '${path.substring(0, path.length - 5)}/'
@@ -310,7 +313,7 @@ class _SiteRedditInterceptor extends InterceptorBase {
 	Future<void> onResponseImpl(Response response, ResponseInterceptorHandler handler) async {
 		if (response.statusCode == 403 && parent.isKnownHost(response.realUri.host)) {
 			if (response.requestOptions.extra.containsKey(_kThrowOnBlock)) {
-				throw SiteRedditBlockedException(parent.imageboard, response.realUri);
+				throw SiteRedditBlockedException(parent.imageboard);
 			}
 			final response2 = await _resolve(response);
 			if (response2 != null) {
@@ -325,7 +328,7 @@ class _SiteRedditInterceptor extends InterceptorBase {
 		final response = err.response;
 		if (response != null && response.statusCode == 403 && parent.isKnownHost(response.realUri.host)) {
 			if (err.requestOptions.extra.containsKey(_kThrowOnBlock)) {
-				throw SiteRedditBlockedException(parent.imageboard, response.realUri);
+				throw SiteRedditBlockedException(parent.imageboard);
 			}
 			final response2 = await _resolve(response);
 			if (response2 != null) {
@@ -339,30 +342,46 @@ class _SiteRedditInterceptor extends InterceptorBase {
 
 class SiteReddit extends ImageboardSite {
 	final _interceptorLock = Mutex();
-	(int, DateTime)? _earliestKnown;
-	(int, DateTime)? _latestKnown;
+	final _lastFailedMoreChildrenApiCall = <CookieJar, DateTime>{};
 
 	@override
 	bool migrateFromPrevious(SiteReddit oldSite) {
-		_earliestKnown = oldSite._earliestKnown;
-		_latestKnown = oldSite._latestKnown;
+		_lastFailedMoreChildrenApiCall.addAll(oldSite._lastFailedMoreChildrenApiCall);
 		return super.migrateFromPrevious(oldSite);
 	}
 
-	void _updateTimeEstimateData(int id, DateTime time) {
-		if (_earliestKnown == null || id < _earliestKnown!.$1) {
-			_earliestKnown = (id, time);
-		}
-		if (_latestKnown == null || id > _latestKnown!.$1) {
-			_latestKnown = (id, time);
-		}
-	}
+	static const _idEpochMilliseconds = 1119484800000; // 2005-06-23 UTC.
+	// Legacy comment IDs and Unix seconds sampled from known creation times.
+	// Earlier history is only a coarse estimate between Reddit's epoch and 2024.
+	static const _legacyCommentTimes = [
+		(0, 1119484800),
+		(45591236669, 1712228837),
+		(45893848936, 1715099184),
+		(49684840489, 1747937248),
+		(50795698811, 1756841707),
+		(54578366474, 1786273938),
+		(55151344595, 1790392115),
+		(55495485826, 1792451513)
+	];
+
 	DateTime _estimateTime(int id) {
-		if (_earliestKnown == null || _latestKnown == null) {
-			return DateTime(2000);
+		if (id >= (1 << 62)) {
+			// New IDs reserve bit 62 and store milliseconds above the low 21 bits.
+			return DateTime.fromMillisecondsSinceEpoch(
+				((id - (1 << 62)) >> 21) + _idEpochMilliseconds,
+				isUtc: true
+			);
 		}
-		final slope = (_latestKnown!.$2.millisecondsSinceEpoch - _earliestKnown!.$2.millisecondsSinceEpoch) / (_latestKnown!.$1 - _earliestKnown!.$1);
-		return DateTime.fromMillisecondsSinceEpoch((slope * (id - _earliestKnown!.$1)).round() + _earliestKnown!.$2.millisecondsSinceEpoch);
+		var upperIndex = 1;
+		while (upperIndex < _legacyCommentTimes.length - 1 && id > _legacyCommentTimes[upperIndex].$1) {
+			upperIndex++;
+		}
+		final (lowerId, lowerSeconds) = _legacyCommentTimes[upperIndex - 1];
+		final (upperId, upperSeconds) = _legacyCommentTimes[upperIndex];
+		// Interpolate within the samples; extrapolate using the last interval afterwards.
+		final milliseconds = lowerSeconds * 1000 +
+			((id - lowerId) / (upperId - lowerId) * (upperSeconds - lowerSeconds) * 1000).round();
+		return DateTime.fromMillisecondsSinceEpoch(milliseconds, isUtc: true);
 	}
 
 	SiteReddit({
@@ -386,6 +405,7 @@ class SiteReddit extends ImageboardSite {
 
 	static const _kDeleted = '[deleted]';
 	static const _kRemoved = '[removed]';
+	static const _kRemovedByModerator = '[ Removed by moderator ]';
 	static const _kCleaned = 'Edit: Comment has been cleaned';
 
 	static String toRedditId(int id) {
@@ -1269,6 +1289,8 @@ class SiteReddit extends ImageboardSite {
 			_ => null
 		};
 		final textIsDeleted = text == _kRemoved || text == _kDeleted || (edited != null && text == _kCleaned);
+		final title = unescape.convert(data['title'] as String).trim().nonEmptyOrNull;
+		final titleIsDeleted = title == _kRemovedByModerator;
 		final asPost = Post(
 			board: data['subreddit'] as String,
 			name: authorIsDeleted ? '' : author,
@@ -1279,15 +1301,14 @@ class SiteReddit extends ImageboardSite {
 			id: id,
 			text: textIsDeleted ? '' : text,
 			spanFormat: PostSpanFormat.reddit,
-			isDeleted: authorIsDeleted || textIsDeleted,
+			isDeleted: authorIsDeleted || textIsDeleted || titleIsDeleted,
 			attachments_: data['is_self'] == true ? [] : attachments,
 			upvotes: (data['score_hidden'] == true || data['hide_score'] == true) ? null : data['score'] as int?,
 			capcode: data['distinguished'] as String?
 		);
-		_updateTimeEstimateData(asPost.id, asPost.time);
 		return Thread(
 			board: data['subreddit'] as String,
-			title: unescape.convert(data['title'] as String).trim().nonEmptyOrNull,
+			title: title,
 			isSticky: data['stickied'] as bool,
 			time: asPost.time,
 			posts_: [asPost],
@@ -1399,7 +1420,7 @@ class SiteReddit extends ImageboardSite {
 	}
 
 	static (String, Map<String, String>?) _getCatalogSuffix(CatalogVariant? variant) => const {
-			CatalogVariant.redditHot: ('/hot.json', null),
+			CatalogVariant.redditHot: ('/.json', null),
 			CatalogVariant.redditNew: ('/new.json', null),
 			CatalogVariant.redditRising: ('/rising.json', null),
 			CatalogVariant.redditControversialPastHour: ('/controversial.json', {'t': 'hour'}),
@@ -1452,94 +1473,196 @@ class SiteReddit extends ImageboardSite {
 		);
 	}
 
+	Stream<Post> _getStubPostsSingle(ThreadIdentifier thread, int postId, int? depth, {required RequestPriority priority, CancelToken? cancelToken}) async* {
+		final response = await client.getUri(Uri.https(baseUrl, '/r/${thread.board}/comments/${toRedditId(thread.id)}/_/${toRedditId(postId)}.json', {
+			if (depth != null) 'depth': depth.toString()
+		}.ifNotEmpty));
+		final (opData, repliesData) = switch(response.data) {
+			[
+				{'data': {'children': [{'data': Map data}, ...]}},
+				{'data': {'children': List children}},
+				...
+			] => (data, children),
+			_ => throw PatternException(response.data)
+		};
+		yield* _makeReplies(thread, repliesData, null, cancelToken);
+	}
+
+	/// Hacky BFS to calculate optimal depth parameter to fetch most new posts
+	static ({int id, int? depth})? _calculateRequest(Map<int, Post> posts, List<int> postIds) {
+		if (postIds.length == 1) {
+			return (id: postIds.first, depth: null);
+		}
+		Iterable<int> getPathToRoot(int start) sync* {
+			int? pointer = start;
+			while (pointer != null) {
+				yield pointer;
+				pointer = posts[pointer]?.parentId;
+			}
+		}
+		final ancestors = <int>{...getPathToRoot(postIds.first)};
+		for (final postId in postIds.skip(1)) {
+			ancestors.retainAll(getPathToRoot(postId));
+			if (ancestors.isEmpty) {
+				break;
+			}
+		}
+		/// I think it's really 200. but just to be safe.
+		const targetCost = 150;
+		final ancestor = posts[ancestors.tryFirst];
+		if (ancestor != null) {
+			late Set<int> previous;
+			Set<int> current = <int>{ancestor.id};
+			int depth = 1;
+			int cost = 0;
+			while (current.isNotEmpty) {
+				previous = current;
+				current = {};
+				for (final parentId in previous) {
+					final parent = posts[parentId];
+					for (final childId in parent?.replyIds ?? <int>[]) {
+						final child = posts[childId];
+						if (child != null && !child.isStub) {
+							current.add(childId);
+						}
+					}
+				}
+				cost += current.length;
+				if (cost > targetCost) {
+					if (depth == 1) {
+						// No point fetching anything
+						return null;
+					}
+					return (id: ancestor.id, depth: depth - 1);
+				}
+				depth++;
+			}
+			// No problem with fetching everything
+			return (id: ancestor.id, depth: null);
+		}
+		return null;
+	}
+
 	@override
-	Future<List<Post>> getStubPosts(ThreadIdentifier thread, List<ParentAndChildIdentifier> postIds, {required RequestPriority priority, CancelToken? cancelToken}) async {
+	Future<List<Post>> getStubPosts(Thread thread, List<int> postIds, {required RequestPriority priority, CancelToken? cancelToken}) async {
+		if (postIds.isEmpty) {
+			return [];
+		}
 		final ret = <Post>[];
-		final childIdsToGet = postIds.take(20).toList();
+		final childIdsToExpect = <int>[];
 		final newPosts = <int, Post>{};
 		final Set<int> newPostsWithReplies = {};
-		if (childIdsToGet.isNotEmpty) {
-			final response = await client.getUri<Map>(Uri.https(baseUrl, '/api/morechildren', {
-				'link_id': 't3_${toRedditId(thread.id)}',
-				'children': 'c1:${childIdsToGet.map((cid) => 't1_${toRedditId(cid.childId)}').join(',')}',
-				'api_type': 'json',
-				'renderstyle': 'html',
-				'r': thread.board
-			}), options: Options(
-				extra: {
-					kPriority: priority
-				},
-				responseType: ResponseType.json
-			), cancelToken: cancelToken);
-			final things = switch(response.data) {
-				{'json': {'data': {'things': List things}}} => things.cast<Map>(),
-				_ => throw PatternException(response.data, 'Bad morechildren resp')
-			};
-			for (final thing in things) {
-				final data = thing['data'] as Map;
-				final parentId = fromRedditId((data['parent'] as String).split('_')[1]);
-				if (thing['kind'] == 'more' || data['id'] == 't1__') {
-					newPosts[parentId]?.hasOmittedReplies = true;
+		final currentPosts = {
+			for (final post in thread.posts_)
+				post.id: post
+		};
+		final singleRequest = _calculateRequest(currentPosts, postIds);
+		if (singleRequest != null) {
+			childIdsToExpect.addAll(postIds);
+			await for (final post in _getStubPostsSingle(thread.identifier, singleRequest.id, singleRequest.depth, priority: priority, cancelToken: cancelToken)) {
+				newPosts[post.id] = post;
+			}
+		}
+		else {
+			try {
+				if (_lastFailedMoreChildrenApiCall[Persistence.currentCookies]?.isAfter(DateTime.now().subtract(const Duration(minutes: 5))) ?? false) {
+					// Don't retry for 5 minutes, hacky DioError here
+					throw DioError(requestOptions: RequestOptions(path: ''), error: SiteRedditBlockedException(imageboard));
 				}
-				else {
-					final id = fromRedditId((data['id'] as String).split('_')[1])!;
-					final doc = parseFragment(HtmlUnescape().convert(data['content'] as String));
-					ImageboardMultiFlag? flag;
-					final flair = doc.querySelector('.flairrichtext');
-					if (flair != null) {
-						flag = ImageboardMultiFlag(
-							parts: flair.children.map((c) {
-								final imageUrl = RegExp(r'background-image: *url\((.*)\)').firstMatch(c.attributes['style'] ?? '')?.group(1);
-								return ImageboardFlag(
-									imageHeight: imageUrl == null ? 0 : 16,
-									imageWidth: imageUrl == null ? 0 : 16,
-									name: c.text,
-									imageUrl: imageUrl ?? ''
-								);
-							}).toList()
-						);
+				childIdsToExpect.addAll(postIds.take(20));
+				final response = await client.getUri<Map>(Uri.https(baseUrl, '/api/morechildren', {
+					'link_id': 't3_${toRedditId(thread.id)}',
+					'children': 'c1:${childIdsToExpect.map((cid) => 't1_${toRedditId(cid)}').join(',')}',
+					'api_type': 'json',
+					'renderstyle': 'html',
+					'r': thread.board
+				}), options: Options(
+					extra: {
+						kPriority: priority
+					},
+					responseType: ResponseType.json
+				), cancelToken: cancelToken);
+				final things = switch(response.data) {
+					{'json': {'data': {'things': List things}}} => things.cast<Map>(),
+					_ => throw PatternException(response.data, 'Bad morechildren resp')
+				};
+				for (final thing in things) {
+					final data = thing['data'] as Map;
+					final parentId = fromRedditId((data['parent'] as String).split('_')[1]);
+					if (thing['kind'] == 'more' || data['id'] == 't1__') {
+						newPosts[parentId]?.hasOmittedReplies = true;
 					}
-					final html = unescape.convert(data['contentHTML'] as String);
-					final text = (data['contentText'] as String).replaceAllMapped(RegExp(r'!\[img\]\(([^)]+)\)'), (match) {
-						final regex = r'href="([^"]+' + match.group(1)! + r'[^"]+)"';
-						final matchInHtml = RegExp(regex).firstMatch(html)?.group(1);
-						if (matchInHtml != null) {
-							return '![img]($matchInHtml)';
+					else {
+						final id = fromRedditId((data['id'] as String).split('_')[1])!;
+						final doc = parseFragment(HtmlUnescape().convert(data['content'] as String));
+						ImageboardMultiFlag? flag;
+						final flair = doc.querySelector('.flairrichtext');
+						if (flair != null) {
+							flag = ImageboardMultiFlag(
+								parts: flair.children.map((c) {
+									final imageUrl = RegExp(r'background-image: *url\((.*)\)').firstMatch(c.attributes['style'] ?? '')?.group(1);
+									return ImageboardFlag(
+										imageHeight: imageUrl == null ? 0 : 16,
+										imageWidth: imageUrl == null ? 0 : 16,
+										name: c.text,
+										imageUrl: imageUrl ?? ''
+									);
+								}).toList()
+							);
 						}
-						return match.group(0)!;
-					});
-					final author = doc.querySelector('.author')?.text ?? '';
-					final authorIsDeleted = author == _kDeleted;
-					final edited = DateTime.tryParse(doc.querySelector('.edited-timestamp')?.attributes['datetime'] ?? '');
-					final textIsDeleted = text == _kRemoved || text == _kDeleted || (edited != null && text == _kCleaned);
-					final post = Post(
-						board: thread.board,
-						text: textIsDeleted ? '' : text,
-						name: authorIsDeleted ? '' : author,
-						isDeleted: authorIsDeleted || textIsDeleted,
-						flag: flag,
-						time: DateTime.tryParse(doc.querySelector('.live-timestamp')?.attributes['datetime'] ?? '') ?? _estimateTime(id),
-						edited: edited,
-						threadId: thread.id,
-						parentId: parentId,
-						id: id,
-						spanFormat: PostSpanFormat.reddit,
-						attachments_: const [],
-						upvotes: doc.querySelector('.score.unvoted')?.attributes['title']?.tryParseInt
-					);
-					_updateTimeEstimateData(post.id, post.time);
-					newPosts[id] = post;
-					if (!(doc.querySelector('.numchildren')?.text.contains('(0 children)') ?? true)) {
-						newPostsWithReplies.add(id);
+						final html = unescape.convert(data['contentHTML'] as String);
+						final text = (data['contentText'] as String).replaceAllMapped(RegExp(r'!\[img\]\(([^)]+)\)'), (match) {
+							final regex = r'href="([^"]+' + match.group(1)! + r'[^"]+)"';
+							final matchInHtml = RegExp(regex).firstMatch(html)?.group(1);
+							if (matchInHtml != null) {
+								return '![img]($matchInHtml)';
+							}
+							return match.group(0)!;
+						});
+						final author = doc.querySelector('.author')?.text ?? '';
+						final authorIsDeleted = author == _kDeleted;
+						final edited = DateTime.tryParse(doc.querySelector('.edited-timestamp')?.attributes['datetime'] ?? '');
+						final textIsDeleted = text == _kRemoved || text == _kDeleted || (edited != null && text == _kCleaned);
+						final post = Post(
+							board: thread.board,
+							text: textIsDeleted ? '' : text,
+							name: authorIsDeleted ? '' : author,
+							isDeleted: authorIsDeleted || textIsDeleted,
+							flag: flag,
+							time: DateTime.tryParse(doc.querySelector('.live-timestamp')?.attributes['datetime'] ?? '') ?? _estimateTime(id),
+							edited: edited,
+							threadId: thread.id,
+							parentId: parentId,
+							id: id,
+							spanFormat: PostSpanFormat.reddit,
+							attachments_: const [],
+							upvotes: doc.querySelector('.score.unvoted')?.attributes['title']?.tryParseInt
+						);
+						newPosts[id] = post;
+						if (!(doc.querySelector('.numchildren')?.text.contains('(0 children)') ?? true)) {
+							newPostsWithReplies.add(id);
+						}
 					}
+				}
+			}
+			on DioError catch (e) {
+				if (e.error is! SiteRedditBlockedException) {
+					rethrow;
+				}
+				_lastFailedMoreChildrenApiCall[Persistence.currentCookies] = DateTime.now();
+				// Fallback to single request
+				childIdsToExpect.clear();
+				childIdsToExpect.add(postIds.first);
+				await for (final post in _getStubPostsSingle(thread.identifier, postIds.first, null, priority: priority, cancelToken: cancelToken)) {
+					newPosts[post.id] = post;
 				}
 			}
 		}
 		final newPostsMatched = newPosts.values.toList();
-		for (final id in childIdsToGet) {
-			final newPost = newPosts[id.childId];
+		for (final id in childIdsToExpect) {
+			final newPost = newPosts[id];
 			if (newPost != null) {
-				newPosts[newPost.parentId]?.maybeAddReplyId(id.childId);
+				newPosts[newPost.parentId]?.maybeAddReplyId(id);
 				ret.add(newPost);
 				newPostsMatched.remove(newPost);
 			}
@@ -1548,12 +1671,12 @@ class SiteReddit extends ImageboardSite {
 					board: thread.board,
 					text: '[shadowbanned]',
 					name: '[shadowbanned]',
-					time: _estimateTime(id.childId),
+					time: _estimateTime(id),
 					threadId: thread.id,
-					id: id.childId,
+					id: id,
 					spanFormat: PostSpanFormat.reddit,
 					attachments_: [],
-					parentId: id.parentId
+					parentId: currentPosts[id]?.parentId
 				));
 			}
 		}
@@ -1642,7 +1765,7 @@ class SiteReddit extends ImageboardSite {
 
 	static final _emotePattern = RegExp(r'!\[img\]\((emote|[^)]+)\)');
 
-	Future<Post> _makePost(Map child, {int? parentId, required ThreadIdentifier thread, CancelToken? cancelToken}) async {
+	Future<Post> _makePost(Map child, {required ThreadIdentifier thread, CancelToken? cancelToken}) async {
 		final id = fromRedditId(child['id'] as String)!;
 		String text = unescape.convert(child['body'] as String).replaceAllMapped(_emotePattern, (match) {
 			final metadata = (child['media_metadata'] as Map?)?[match.group(1)] as Map?;
@@ -1682,10 +1805,47 @@ class SiteReddit extends ImageboardSite {
 			id: id,
 			spanFormat: PostSpanFormat.reddit,
 			attachments_: attachments,
-			parentId: parentId,
+			parentId: fromRedditId((child['parent_id'] as String).split('_')[1]),
 			upvotes: (child['score_hidden'] == true || child['hide_score'] == true) ? null : child['score'] as int?,
 			capcode: child['distinguished'] as String?
 		);
+	}
+
+	Stream<Post> _makeReplies(ThreadIdentifier thread, List<dynamic> childData, Post? parent, CancelToken? cancelToken) async* {
+		for (final childContainer in childData.cast<Map>()) {
+			final child = childContainer['data'] as Map;
+			if (childContainer['kind'] == 't1') {
+				final post = await _makePost(child, thread: thread, cancelToken: cancelToken);
+				yield post;
+				if (child['replies'] case {'data': {'children': List children}}) {
+					yield* _makeReplies(thread, children, post, cancelToken);
+				}
+			}
+			else if (childContainer['kind'] == 'more') {
+				if (child['id'] == '_') {
+					parent?.hasOmittedReplies = true;
+				}
+				for (final childId in child['children'] as List) {
+					final id = fromRedditId(childId as String)!;
+					final parentId = fromRedditId((child['parent_id'] as String).split('_')[1]);
+					yield Post(
+						board: thread.board,
+						text: '',
+						name: '',
+						time: _estimateTime(id),
+						threadId: thread.id,
+						id: id,
+						spanFormat: PostSpanFormat.stub,
+						parentId: parentId,
+						attachments_: []
+					);
+				}
+			}
+			else {
+				print('Ignoring child with kind ${child['kind']}');
+				print(child);
+			}
+		}
 	}
 
 	@override
@@ -1702,43 +1862,9 @@ class SiteReddit extends ImageboardSite {
 			_ => throw PatternException(response.data)
 		};
 		final ret = await _makeThread(opData, cancelToken: cancelToken);
-		Future<void> addChildren(int parentId, List<dynamic> childData, Post? parent) async {
-			for (final childContainer in childData.cast<Map>()) {
-				final child = childContainer['data'] as Map;
-				if (childContainer['kind'] == 't1') {
-					final post = await _makePost(child, parentId: parentId, thread: thread, cancelToken: cancelToken);
-					ret.posts_.add(post);
-					_updateTimeEstimateData(post.id, post.time);
-					if (child['replies'] case {'data': {'children': List children}}) {
-						await addChildren(post.id, children, post);
-					}
-				}
-				else if (childContainer['kind'] == 'more') {
-					if (child['id'] == '_') {
-						parent?.hasOmittedReplies = true;
-					}
-					for (final childId in child['children'] as List) {
-						final id = fromRedditId(childId as String)!;
-						ret.posts_.add(Post(
-							board: thread.board,
-							text: '',
-							name: '',
-							time: _estimateTime(id),
-							threadId: thread.id,
-							id: id,
-							spanFormat: PostSpanFormat.stub,
-							parentId: parentId,
-							attachments_: []
-						));
-					}
-				}
-				else {
-					print('Ignoring child with kind ${child['kind']}');
-					print(child);
-				}
-			}
+		await for (final reply in _makeReplies(thread, repliesData, null, cancelToken)) {
+			ret.posts_.add(reply);
 		}
-		await addChildren(thread.id, repliesData, null);
 		return ret;
 	}
 
@@ -1889,7 +2015,7 @@ class SiteReddit extends ImageboardSite {
 	bool get hasPagedCatalog => true;
 
 	@override
-	Future<Thread> getThreadFromArchive(ThreadIdentifier thread, {Future<void> Function(Thread)? customValidator, required RequestPriority priority, CancelToken? cancelToken, String? archiveName}) => getThread(thread, priority: priority, cancelToken: cancelToken);
+	Future<Thread> getThreadFromArchive(ThreadIdentifier thread, {required bool? isArchived, Future<void> Function(Thread)? customValidator, required RequestPriority priority, CancelToken? cancelToken, String? archiveName}) => getThread(thread, priority: priority, cancelToken: cancelToken);
 
 	@override
 	List<CatalogVariantGroup> get catalogVariantGroups => const [
@@ -1959,6 +2085,12 @@ class SiteReddit extends ImageboardSite {
 	String formatBoardSearchLink(String name, String query) => '/r/$name/$query';
 
 	@override
+	String formatUsername(String name) => '/u/$name';
+
+	@override
+	String formatUsernameShort(String name) => name;
+
+	@override
 	int placeOrphanPost(List<Post> posts, Post post) {
 		// No idea where to put it
 		posts.add(post);
@@ -2002,6 +2134,12 @@ class SiteReddit extends ImageboardSite {
 	Uri? get authPage => Uri.https(baseUrl, '/login');
 	@override
 	Set<String> get authPageFormFields => const {'username', 'password'};
+
+	@override
+	void didClearCookies(CookieJar jar) {
+		super.didClearCookies(jar);
+		_lastFailedMoreChildrenApiCall.remove(jar);
+	}
 
 	@override
 	bool operator == (Object other) =>

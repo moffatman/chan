@@ -6,7 +6,6 @@ import 'package:auto_size_text/auto_size_text.dart';
 import 'package:chan/main.dart';
 import 'package:chan/models/attachment.dart';
 import 'package:chan/models/board.dart';
-import 'package:chan/models/parent_and_child.dart';
 import 'package:chan/models/thread.dart';
 import 'package:chan/pages/master_detail.dart';
 import 'package:chan/pages/overscroll_modal.dart';
@@ -20,6 +19,7 @@ import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/notifications.dart';
 import 'package:chan/services/outbox.dart';
 import 'package:chan/services/persistence.dart';
+import 'package:chan/services/pick_archive.dart';
 import 'package:chan/services/posts_image.dart';
 import 'package:chan/services/settings.dart';
 import 'package:chan/services/share.dart';
@@ -33,6 +33,7 @@ import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/attachment_thumbnail.dart';
 import 'package:chan/widgets/attachment_viewer.dart';
+import 'package:chan/widgets/default_gesture_detector.dart';
 import 'package:chan/widgets/imageboard_icon.dart';
 import 'package:chan/widgets/imageboard_scope.dart';
 import 'package:chan/widgets/notifying_icon.dart';
@@ -133,7 +134,7 @@ extension _DisableUpdates on PersistentThreadState {
 enum _AttachmentCachingStatus {
 	uncached,
 	cached,
-	willNotAutoCacheDueToRateLimiting,
+	willNotAutoCache,
 	uncacheable;
 	bool get isCached => this == cached;
 }
@@ -141,7 +142,8 @@ enum _AttachmentCachingStatus {
 class ThreadPage extends StatefulWidget {
 	final ThreadIdentifier thread;
 	final int? initialPostId;
-	final String? initiallyUseArchive;
+	final String? initiallyForceArchive;
+	final String? initiallyHintArchive;
 	final int boardSemanticId;
 	final String? initialSearch;
 	final ValueChanged<ThreadIdentifier>? onWantChangeThread;
@@ -149,7 +151,8 @@ class ThreadPage extends StatefulWidget {
 	const ThreadPage({
 		required this.thread,
 		this.initialPostId,
-		this.initiallyUseArchive,
+		this.initiallyForceArchive,
+		this.initiallyHintArchive,
 		required this.boardSemanticId,
 		this.initialSearch,
 		this.onWantChangeThread,
@@ -170,7 +173,29 @@ class ThreadPageState extends State<ThreadPage> {
 	bool _useAllDummies = false;
 	late final RefreshableListController<Post> _listController;
 	late PostSpanRootZoneData zone;
-	bool blocked = false;
+	bool _blocked = false;
+	bool _pendingUpdateHapticFeedback = false;
+	bool get blocked => _blocked;
+	set blocked(bool value) {
+		_blocked = value;
+		if (!value && _pendingUpdateHapticFeedback) {
+			WidgetsBinding.instance.addPostFrameCallback((_) {
+				if (mounted && !blocked && _pendingUpdateHapticFeedback) {
+					_pendingUpdateHapticFeedback = false;
+					mediumHapticFeedback();
+				}
+			});
+		}
+	}
+
+	void _onUpdateHapticFeedback() {
+		if (blocked) {
+			_pendingUpdateHapticFeedback = true;
+		}
+		else {
+			mediumHapticFeedback();
+		}
+	}
 	Listenable? _threadStateListenable;
 	int lastSavedPostsLength = 0;
 	int lastHiddenMD5sLength = 0;
@@ -197,6 +222,8 @@ class ThreadPageState extends State<ThreadPage> {
 	late final StreamSubscription<(Attachment, Object)> _cacheSubscription;
 	(Object, StackTrace)? _ensureAllTranslatedError;
 	final Set<int> _hotPostIds = {};
+	// null: live; empty: any archive; otherwise: preferred archive.
+	String? _archiveToLoad;
 
 	static const _kHighlightZero = 0.0;
 	static const _kHighlightPartial = 0.35;
@@ -307,11 +334,11 @@ class ThreadPageState extends State<ThreadPage> {
 	});
 
 	bool get useTree => persistentState.useTree ?? context.read<Persistence>().browserState.useTree ?? context.read<ImageboardSite>().useTree;
-	String? get archiveName {
+	String? get archiveNameForUrl {
 		if (persistentState.thread?.identifier == widget.thread) {
 			return persistentState.thread?.archiveName;
 		}
-		return widget.initiallyUseArchive;
+		return _archiveToLoad ?? widget.initiallyHintArchive ?? context.read<PersistentBrowserTab?>()?.initiallyHintArchive[widget.thread];
 	}
 
 	/// Returns whether a load was needed
@@ -321,10 +348,7 @@ class ThreadPageState extends State<ThreadPage> {
 		final usesStubs = persistentState.thread?.posts_.any((p) => p.isStub) ?? false;
 		if (usesStubs) {
 			if (post?.isStub ?? true) {
-				post = (await _updateWithStubItems([ParentAndChildIdentifier(
-					parentId: -1, // Should be ignored
-					childId: postId
-				)])).tryFirstWhere((p) => p.id == postId);
+				post = (await _updateWithStubItems([postId])).tryFirstWhere((p) => p.id == postId);
 				await _listController.state?.acceptNewList(zone.findThread(persistentState.id)!.postsToShow.toList());
 				loadedSomething = true;
 			}
@@ -352,10 +376,7 @@ class ThreadPageState extends State<ThreadPage> {
 			loadedSomething = true;
 			if (context.read<ImageboardSite>().isPaged) {
 				// This will find the page and load the post
-				await _updateWithStubItems([ParentAndChildIdentifier(
-					parentId: widget.thread.id,
-					childId: postId
-				)]);
+				await _updateWithStubItems([postId]);
 				await _listController.state?.acceptNewList(zone.findThread(persistentState.id)!.postsToShow.toList());
 			}
 			else {
@@ -393,6 +414,8 @@ class ThreadPageState extends State<ThreadPage> {
 			// too early to try to scroll
 			return;
 		}
+		// Consume the pending jump even when an explicit target takes precedence.
+		final initialPostId = context.read<PersistentBrowserTab?>()?.initialPostId.remove(widget.thread);
 		final int postId;
 		double? targetAlignment;
 		bool glow = false;
@@ -405,10 +428,9 @@ class ThreadPageState extends State<ThreadPage> {
 			postId = widget.initialPostId!;
 			glow = true;
 		}
-		else if (context.read<PersistentBrowserTab?>()?.initialPostId[widget.thread] != null) {
-			postId = context.read<PersistentBrowserTab>().initialPostId[widget.thread]!;
+		else if (initialPostId != null) {
+			postId = initialPostId;
 			glow = true;
-			context.read<PersistentBrowserTab?>()?.initialPostId.remove(widget.thread);
 		}
 		else if (persistentState.firstVisiblePostId != null) {
 			postId = persistentState.firstVisiblePostId!;
@@ -437,15 +459,7 @@ class ThreadPageState extends State<ThreadPage> {
 			return;
 		}
 		if (persistentState.thread != null) {
-			double? alignment = _listController.findItem((p) => p.id == postId)?.alignment;
-			bool alignmentMatches() => switch ((alignment, targetAlignment)) {
-				// Alignment is close enough
-				(double a, double ta) => (ta - a).abs() < 0.05,
-				// Just ensure it's onscreen
-				(double a, null) => a >= 0 && a <= 1.0,
-				// Item not built yet
-				(null, _) => false
-			};
+			bool alignmentMatches() => _listController.isAtAlignment((p) => p.id == postId, alignment: targetAlignment);
 			if (alignmentMatches()) {
 				if (_useAllDummies || blocked) {
 					setState(() {
@@ -469,7 +483,6 @@ class ThreadPageState extends State<ThreadPage> {
 					await WidgetsBinding.instance.endOfFrame;
 				}
 				if (!mounted) return;
-				alignment = _listController.findItem((p) => p.id == postId)?.alignment;
 				if (alignmentMatches()) {
 					if (_useAllDummies) {
 						//await Future.delayed(const Duration(milliseconds: 500));
@@ -591,10 +604,11 @@ class ThreadPageState extends State<ThreadPage> {
 			if (firstIndex != -1) {
 				_firstSeenIndex = min(firstIndex, _firstSeenIndex ?? firstIndex);
 				final firstItem = _listController.getItem(firstIndex);
-				if (persistentState.firstVisiblePostId != firstItem.item.id) {
+				final firstVisibleId = firstItem.isSyntheticParentOfId ?? firstItem.item.id;
+				if (persistentState.firstVisiblePostId != firstVisibleId) {
 					runWhenIdle(const Duration(milliseconds: 500), persistentState.save);
 				}
-				persistentState.firstVisiblePostId = firstItem.item.id;
+				persistentState.firstVisiblePostId = firstVisibleId;
 				persistentState.firstVisiblePostAlignment = _listController.getItemAlignment(firstIndex);
 			}
 			final i0 = _firstSeenIndex;
@@ -603,12 +617,13 @@ class ThreadPageState extends State<ThreadPage> {
 				final items = _listController.items.toList();
 				final i0Clamped = i0.clamp(0, items.length - 1);
 				final seenIds = items.sublist(i0Clamped, i1.clamp(i0Clamped, items.length - 1) + 1)
-														 .where((p) => !_listController.isItemHidden(p).isHidden && p.representsUnloadedPages.isEmpty)
-														 .expand((p) => [p.item.id, ...p.representsKnownStubChildren.map((s) => s.childId)]);
+														 .where((p) => p.isSyntheticParentOfId == null && !_listController.isItemHidden(p).isHidden && p.representsUnloadedPages.isEmpty)
+														 .expand((p) => [p.item.id, ...p.representsKnownStubChildren]);
 				final lengthBefore = persistentState.unseenPostIds.data.length;
 				persistentState.unseenPostIds.data.removeAll(seenIds);
 				if (lengthBefore != persistentState.unseenPostIds.data.length) {
 					persistentState.didUpdate();
+					_indicatorKey.currentState?._updateCounts();
 					runWhenIdle(const Duration(milliseconds: 250), persistentState.save);
 				}
 			}
@@ -619,10 +634,15 @@ class ThreadPageState extends State<ThreadPage> {
 		}
 	}
 
-	Future<void> _checkAttachmentCache(Attachment attachment) async {
+	Future<void> _checkAttachmentCache((Post, Attachment) item) async {
+		final (post, attachment) = item;
 		if (_cached[attachment] == _AttachmentCachingStatus.cached) return;
 		if (attachment.type == AttachmentType.pdf || attachment.type == AttachmentType.url) {
 			_cached[attachment] = _AttachmentCachingStatus.uncacheable;
+			return;
+		}
+		if (post.isDeleted) {
+			_cached[attachment] = _AttachmentCachingStatus.willNotAutoCache;
 			return;
 		}
 		_cached[attachment] = switch (await (await AttachmentCache.optimisticallyFindFile(attachment))?.exists()) {
@@ -632,7 +652,7 @@ class ThreadPageState extends State<ThreadPage> {
 	}
 
 	Future<void> _updateCached({required bool onscreenOnly}) async {
-		final attachments = (onscreenOnly ? _listController.visibleItems : _listController.items).expand((p) => p.item.attachments).toSet();
+		final attachments = (onscreenOnly ? _listController.visibleItems : _listController.items).expand((p) => p.item.attachments.map((a) => (p.item, a))).toSet();
 		await Future.wait(attachments.map(_checkAttachmentCache));
 	}
 
@@ -663,7 +683,7 @@ class ThreadPageState extends State<ThreadPage> {
 			if (attachment.isRateLimited) {
 				// Shouldn't preload as it will probably ban us from the server for too many requests
 				newlyRateLimited++;
-				_cached[attachment] = _AttachmentCachingStatus.willNotAutoCacheDueToRateLimiting;
+				_cached[attachment] = _AttachmentCachingStatus.willNotAutoCache;
 				continue;
 			}
 			final controller = AttachmentViewerController(
@@ -691,7 +711,7 @@ class ThreadPageState extends State<ThreadPage> {
 			_cached[attachment] = _AttachmentCachingStatus.cached;
 			_indicatorKey.currentState?.setState(() {});
 		}
-		final count = automatic ? newlyRateLimited : _cached.values.countOf(_AttachmentCachingStatus.willNotAutoCacheDueToRateLimiting);
+		final count = automatic ? newlyRateLimited : _cached.values.countOf(_AttachmentCachingStatus.willNotAutoCache);
 		if (mounted && count > 0) {
 			showToast(
 				context: context,
@@ -719,8 +739,9 @@ class ThreadPageState extends State<ThreadPage> {
 	}
 
 	void _onAttachmentCache((Attachment, Object) obj) {
-		if (persistentState.thread?.posts_.any((p) => p.attachments.contains(obj.$1)) ?? false) {
-			_checkAttachmentCache(obj.$1);
+		final post = persistentState.thread?.posts_.tryFirstWhere((p) => p.attachments.contains(obj.$1));
+		if (post != null) {
+			_checkAttachmentCache((post, obj.$1));
 		}
 	}
 
@@ -760,13 +781,15 @@ class ThreadPageState extends State<ThreadPage> {
 			Future.microtask(() => _maybeInitialAutoTranslate(thread));
 		}
 		else {
-			persistentState.ensureThreadLoaded().then((thread) {
+			final stateToLoad = persistentState;
+			stateToLoad.ensureThreadLoaded().then((thread) {
+				if (!mounted || persistentState != stateToLoad) return;
+				_archiveToLoad ??= thread?.archiveName;
 				_onThreadStateListenableUpdate();
 				_maybeInitialAutoTranslate(thread);
 			});
 		}
-		persistentState.useArchive |= widget.initiallyUseArchive != null;
-		persistentState.useArchive |= context.read<PersistentBrowserTab?>()?.initiallyUseArchive[widget.thread] != null;
+		_archiveToLoad = widget.initiallyForceArchive ?? context.read<PersistentBrowserTab?>()?.initiallyForceArchive[widget.thread] ?? persistentState.thread?.archiveName;
 		persistentState.save();
 		_maybeUpdateWatch();
 		persistentState.thread?.preinit();
@@ -881,6 +904,7 @@ class ThreadPageState extends State<ThreadPage> {
 	void didUpdateWidget(ThreadPage oldWidget) {
 		super.didUpdateWidget(oldWidget);
 		if (widget.thread != oldWidget.thread) {
+			_pendingUpdateHapticFeedback = false;
 			_cached.clear();
 			_cachingQueue.clear();
 			_passedFirstLoad = false;
@@ -893,12 +917,14 @@ class ThreadPageState extends State<ThreadPage> {
 			_weakNavigatorKey.currentState!.popAllExceptFirst();
 			persistentState.save(); // Save old state in case it had pending scroll update to save
 			persistentState = context.read<Persistence>().getThreadState(widget.thread, updateOpenedTime: true);
-			persistentState.ensureThreadLoaded().then((thread) {
+			final stateToLoad = persistentState;
+			stateToLoad.ensureThreadLoaded().then((thread) {
+				if (!mounted || persistentState != stateToLoad) return;
+				_archiveToLoad ??= thread?.archiveName;
 				_onThreadStateListenableUpdate();
 				_maybeInitialAutoTranslate(thread);
 			});
-			persistentState.useArchive |= widget.initiallyUseArchive != null;
-			persistentState.useArchive |= context.read<PersistentBrowserTab?>()?.initiallyUseArchive[widget.thread] != null;
+			_archiveToLoad = widget.initiallyForceArchive ?? context.read<PersistentBrowserTab?>()?.initiallyForceArchive[widget.thread] ?? persistentState.thread?.archiveName;
 			final oldZone = zone;
 			Future.delayed(const Duration(milliseconds: 100), () => oldZone.dispose());
 			final imageboard = context.read<Imageboard>();
@@ -922,7 +948,6 @@ class ThreadPageState extends State<ThreadPage> {
 			);
 			_updateHotPostIds();
 			_maybeUpdateWatch();
-			persistentState.save();
 			if ((persistentState.firstVisiblePostAlignment ?? 0) < 0) {
 				// Scrolled down somewhat
 				blocked = true;
@@ -939,13 +964,18 @@ class ThreadPageState extends State<ThreadPage> {
 			}
 			setState(() {});
 		}
-		else if (widget.initialPostId != oldWidget.initialPostId && widget.initialPostId != null) {
-			_ensurePostLoaded(widget.initialPostId!).then((_) async {
-				setState(() {});
-				await WidgetsBinding.instance.endOfFrame;
-				await _listController.animateTo((post) => post.id == widget.initialPostId!, orElseLast: (post) => post.id <= widget.initialPostId!, alignment: 0.0, duration: const Duration(milliseconds: 500));
-				await _glowPost(widget.initialPostId!);
-			});
+		else {
+			if (widget.initialPostId != oldWidget.initialPostId && widget.initialPostId != null) {
+				_ensurePostLoaded(widget.initialPostId!).then((_) async {
+					setState(() {});
+					await WidgetsBinding.instance.endOfFrame;
+					await _listController.animateTo((post) => post.id == widget.initialPostId!, orElseLast: (post) => post.id <= widget.initialPostId!, alignment: 0.0, duration: const Duration(milliseconds: 500));
+					await _glowPost(widget.initialPostId!);
+				});
+			}
+			if (widget.initiallyForceArchive != oldWidget.initiallyForceArchive && widget.initiallyForceArchive != null) {
+				loadFromArchive(widget.initiallyForceArchive);
+			}
 		}
 		_searching |= widget.initialSearch?.isNotEmpty ?? false;
 	}
@@ -957,7 +987,7 @@ class ThreadPageState extends State<ThreadPage> {
 		setHandoffUrl(_foreground ? context.read<ImageboardSite>().getWebUrl(
 			board: widget.thread.board,
 			threadId: widget.thread.id,
-			archiveName: archiveName
+			archiveName: archiveNameForUrl
 		) : null);
 	}
 
@@ -968,6 +998,7 @@ class ThreadPageState extends State<ThreadPage> {
 		}
 		else {
 			if (explicitScrollToId == widget.thread.id) {
+				context.read<PersistentBrowserTab?>()?.initialPostId.remove(widget.thread);
 				_glowPost(widget.thread.id);
 			}
 			if (_useAllDummies || blocked) {
@@ -987,7 +1018,7 @@ class ThreadPageState extends State<ThreadPage> {
 		final imageboard = context.read<Imageboard>();
 		final commonParentIds = [widget.boardSemanticId, 0];
 		List<TaggedAttachment> attachments = _listController.items.expand((item) {
-			if (item.representsStubChildren || _listController.isItemHidden(item).isDuplicate) {
+			if (item.isSyntheticParentOfId != null || item.representsStubChildren || _listController.isItemHidden(item).isDuplicate) {
 				return const <TaggedAttachment>[];
 			}
 			return item.item.attachments.map((a) => TaggedAttachment(
@@ -997,6 +1028,17 @@ class ThreadPageState extends State<ThreadPage> {
 				postId: item.item.id
 			));
 		}).toList();
+		if (initialAttachment != null && useTree && !attachments.contains(initialAttachment)) {
+			final tapped = initialAttachment;
+			final index = attachments.indexWhere((attachment) =>
+				attachment.imageboard.key == tapped.imageboard.key &&
+				attachment.postId == tapped.postId && attachment.attachment.id == tapped.attachment.id);
+			if (index != -1) {
+				// A synthetic parent has a different ancestry from the original.
+				// Keep the attachment's position but use the tapped thumbnail's Hero tag.
+				attachments[index] = tapped;
+			}
+		}
 		if (!attachments.contains(initialAttachment)) {
 			final hiddenAttachments = _listController.state?.filteredValues.expand((item) => item.item.attachments.map((a) => TaggedAttachment(
 				attachment: a,
@@ -1097,17 +1139,26 @@ class ThreadPageState extends State<ThreadPage> {
 		final thread = persistentState.thread;
 		if (persistentState.identifier == asArchived.threadIdentifier && thread != null) {
 			final newInsert = zone.findPost(asArchived.id) == null;
+			final oldPost = thread.posts_.tryFirstWhere((post) => post.id == asArchived.id);
+			bool needToSave = !asArchived.isStub && oldPost?.isStub != false &&
+				persistentState.recordTreeLateArrival(asArchived.id);
 			thread.mergePosts(null, [asArchived], context.read<ImageboardSite>());
 			if (newInsert) {
 				_highlightPosts[asArchived.id] = _kHighlightFull;
-				persistentState.unseenPostIds.data.add(asArchived.id);
+				needToSave |= persistentState.unseenPostIds.data.add(asArchived.id);
 			}
 			zone.addThread(thread);
 			_updateHotPostIds();
 			await persistentState.didMutateThread();
+			if (needToSave) await persistentState.save();
 			await _listController.state?.acceptNewList(thread.postsToShow.toList());
 			setState(() {});
 		}
+	}
+
+	Future<void> loadFromArchive(String? archiveToLoad) async {
+		setState(() => _archiveToLoad = archiveToLoad);
+		await _listController.blockAndUpdate();
 	}
 
 	Future<void> _switchToLive() async {
@@ -1116,10 +1167,7 @@ class ThreadPageState extends State<ThreadPage> {
 			persistentState.thread?.isArchived = false;
 			persistentState.didMutateThread();
 		}
-		persistentState.useArchive = false;
-		await persistentState.save();
-		setState(() {});
-		await _listController.blockAndUpdate();
+		await loadFromArchive(null);
 	}
 
 	Future<void> _tapWatchButton({required bool long}) async {
@@ -1321,24 +1369,27 @@ class ThreadPageState extends State<ThreadPage> {
 	}
 
 	Future<Thread> _getUpdatedThread(CancelToken? cancelToken) async {
+		if (_updateHighlightedPosts(restoring: false)) {
+			_listController.state?.forceRebuildId++;
+			setState(() {});
+		}
 		final tmpPersistentState = persistentState;
 		final site = context.read<ImageboardSite>();
 		final settings = Settings.instance;
 		final notifications = context.read<Notifications>();
 		final oldThread = tmpPersistentState.thread;
 		final bool firstLoad = oldThread == null;
+		final initiallyHintArchive = widget.initiallyHintArchive ?? context.read<PersistentBrowserTab?>()?.initiallyHintArchive[widget.thread];
 		// The thread might switch in this interval
 		_checkForeground();
 		Thread newThread;
-		if (tmpPersistentState.useArchive) {
+		if (_archiveToLoad case final requestedArchiveName?) {
 			newThread = await site.getThreadFromArchive(
 				widget.thread,
 				priority: _priority,
 				cancelToken: cancelToken,
-				archiveName:
-					tmpPersistentState.thread?.archiveName ??
-					widget.initiallyUseArchive ??
-					context.read<PersistentBrowserTab?>()?.initiallyUseArchive[widget.thread]
+				archiveName: requestedArchiveName,
+				isArchived: null
 			);
 		}
 		else {
@@ -1377,42 +1428,53 @@ class ThreadPageState extends State<ThreadPage> {
 				}
 			}
 			catch (e, st) {
-				final cached = firstLoad ? (tmpPersistentState.thread ?? await Persistence.getCachedThread(tmpPersistentState.imageboardKey, widget.thread.board, widget.thread.id)) : null;
-				if (cached != null && (e is ThreadNotFoundException || (settings.isNetworkDown && e is DioError))) {
-					// Deleted thread or no connectivity - fall back to last cached copy
-					if (e is ThreadNotFoundException) {
-						cached.isDeleted = true;
-						cached.isArchived = true;
-					}
-					newThread = cached;
+				if (e is ThreadNotFoundException && initiallyHintArchive != null && site.archives.isNotEmpty) {
+					newThread = await site.getThreadFromArchive(
+						widget.thread,
+						priority: _priority,
+						cancelToken: cancelToken,
+						archiveName: initiallyHintArchive,
+						isArchived: true
+					);
 				}
 				else {
-					if (e is ThreadNotFoundException) {
-						if (site.archives.isEmpty) {
-							tmpPersistentState.thread?.isDeleted = true;
-							_listController.state?.forceRebuildId++;
-							setState(() {});
+					final cached = firstLoad ? (tmpPersistentState.thread ?? await Persistence.getCachedThread(tmpPersistentState.imageboardKey, widget.thread.board, widget.thread.id)) : null;
+					if (cached != null && (e is ThreadNotFoundException || (settings.isNetworkDown && e is DioError))) {
+						// Deleted thread or no connectivity - fall back to last cached copy
+						if (e is ThreadNotFoundException) {
+							cached.isDeleted = true;
+							cached.isArchived = true;
 						}
-						if (!firstLoad && tmpPersistentState.savedTime == null) {
-							// The thread just died in front of us. Warn that it won't
-							// be readable again unless it is saved for offline use.
-							showToast(
-								context: context,
-								icon: CupertinoIcons.trash,
-								message: 'Thread was deleted',
-								easyButton: (
-									'Save offline',
-									() {
-										tmpPersistentState.savedTime = DateTime.now();
-										tmpPersistentState.save();
-										_cacheAttachmentsPermanently();
-										setState(() {});
-									}
-								)
-							);
-						}
+						newThread = cached;
 					}
-					Error.throwWithStackTrace(e, st);
+					else {
+						if (e is ThreadNotFoundException) {
+							if (site.archives.isEmpty) {
+								tmpPersistentState.thread?.isDeleted = true;
+								_listController.state?.forceRebuildId++;
+								setState(() {});
+							}
+							if (!firstLoad && tmpPersistentState.savedTime == null) {
+								// The thread just died in front of us. Warn that it won't
+								// be readable again unless it is saved for offline use.
+								showToast(
+									context: context,
+									icon: CupertinoIcons.trash,
+									message: 'Thread was deleted',
+									easyButton: (
+										'Save offline',
+										() {
+											tmpPersistentState.savedTime = DateTime.now();
+											tmpPersistentState.save();
+											_cacheAttachmentsPermanently();
+											setState(() {});
+										}
+									)
+								);
+							}
+						}
+						Error.throwWithStackTrace(e, st);
+					}
 				}
 			}
 		}
@@ -1436,6 +1498,12 @@ class ThreadPageState extends State<ThreadPage> {
 		_checkForNewGeneral();
 		if (newThread != tmpPersistentState.thread) {
 			await newThread.preinit();
+			// The watcher or a stub load may have updated the shared thread
+			// while references and spans were being loaded above.
+			final latestThread = tmpPersistentState.thread;
+			if (latestThread != null && !identical(latestThread, newThread)) {
+				newThread.mergePosts(latestThread, latestThread.posts_, site);
+			}
 			tmpPersistentState.thread = newThread;
 			if (persistentState == tmpPersistentState) {
 				zone.addThread(newThread);
@@ -1509,14 +1577,15 @@ class ThreadPageState extends State<ThreadPage> {
 		Future.microtask(_onSlowScroll);
 	}
 
-	Future<List<Post>> _updateWithStubItems(List<ParentAndChildIdentifier> ids, {CancelToken? cancelToken}) async {
-		final thread = persistentState.thread;
-		if (thread == null) {
+	Future<List<Post>> _updateWithStubItems(List<int> ids, {CancelToken? cancelToken}) async {
+		final requestedThread = persistentState.thread;
+		if (requestedThread == null) {
 			throw Exception('Thread not loaded');
 		}
 		final site = context.read<ImageboardSite>();
-		final newChildren = await site.getStubPosts(thread.identifier, ids, priority: RequestPriority.interactive, cancelToken: cancelToken);
-		if (widget.thread != thread.identifier) {
+		final newChildren = await site.getStubPosts(requestedThread, ids, priority: RequestPriority.interactive, cancelToken: cancelToken);
+		final thread = persistentState.thread;
+		if (thread == null || widget.thread != requestedThread.identifier || thread.identifier != requestedThread.identifier) {
 			throw Exception('Thread changed');
 		}
 		final oldPosts = {
@@ -1535,14 +1604,13 @@ class ThreadPageState extends State<ThreadPage> {
 			}
 			return false;
 		});
-		final treeSplitId = persistentState.treeSplitId;
 		for (final p in newChildren) {
-			if (oldPosts[p.id]?.isStub != p.isStub && !persistentState.youIds.contains(p.id)) {
-				if (treeSplitId != null && p.id <= treeSplitId) {
-					needToSave |= persistentState.upgradedStubPostIds.data.add(p.id);
+			if (!p.isStub && oldPosts[p.id]?.isStub != false) {
+				needToSave |= persistentState.recordTreeLateArrival(p.id);
+				if (!persistentState.youIds.contains(p.id)) {
+					needToSave |= persistentState.unseenPostIds.data.add(p.id);
+					_highlightPosts[p.id] = _kHighlightFull;
 				}
-				needToSave |= persistentState.unseenPostIds.data.add(p.id);
-				_highlightPosts[p.id] = _kHighlightFull;
 			}
 			else if (oldPosts[p.id]?.edited != p.edited) {
 				needToSave |= persistentState.unseenPostIds.data.add(p.id);
@@ -1550,9 +1618,9 @@ class ThreadPageState extends State<ThreadPage> {
 			}
 		}
 		final anyNew = thread.mergePosts(null, newChildren, site);
-		if (ids.length == 1 && ids.single.childId == ids.single.parentId && !site.isPaged) {
+		if (ids.length == 1 && !site.isPaged) {
 			// Clear hasOmittedReplies in case it has only omitted shadowbanned replies
-			thread.posts_.tryFirstWhere((p) => p.id == ids.single.childId)?.hasOmittedReplies = false;
+			thread.posts_.tryFirstWhere((p) => p.id == ids.single)?.hasOmittedReplies = false;
 		}
 		zone.addThread(thread);
 		if (anyNew) {
@@ -1678,14 +1746,16 @@ class ThreadPageState extends State<ThreadPage> {
 	@override
 	Widget build(BuildContext context) {
 		_parentTab = context.watchIdentity<PersistentBrowserTab?>();
+		final tabBoardKey = context.select<PersistentBrowserTab?, BoardKey?>((t) => t?.boardKey);
 		final imageboard = context.watch<Imageboard>();
 		final site = imageboard.site;
 		final theme = context.watch<SavedTheme>();
+		final isDetailPaneForSameBoard = (context.watch<MasterDetailLocation?>()?.isDetail ?? false) && tabBoardKey == widget.thread.boardKey;
 		final titleText =
 			(persistentState.thread?.title ?? site.getThreadFromCatalogCache(widget.thread)?.title)?.nonEmptyOrNull
 			?? (persistentState.thread ?? site.getThreadFromCatalogCache(widget.thread))?.posts_.first.buildText().nonEmptyOrNull;
 		String title;
-		if (site.supportsMultipleBoards && !site.hasSharedIdSpace) {
+		if (site.supportsMultipleBoards && !site.hasSharedIdSpace && !isDetailPaneForSameBoard) {
 			if (titleText != null) {
 				title = '${site.formatBoardName(widget.thread.board)} - $titleText';
 			}
@@ -1759,14 +1829,14 @@ class ThreadPageState extends State<ThreadPage> {
 									child: Padding(
 										padding: const EdgeInsets.only(top: 8, bottom: 8),
 										child: Row(
-											mainAxisAlignment: MainAxisAlignment.center,
-											mainAxisSize: MainAxisSize.min,
+											mainAxisAlignment: isDetailPaneForSameBoard ? MainAxisAlignment.start : MainAxisAlignment.center,
+											mainAxisSize: isDetailPaneForSameBoard ? MainAxisSize.max : MainAxisSize.min,
 											children: [
 												if (persistentState.incognito) const Padding(
 													padding: EdgeInsets.only(right: 6),
 													child: Icon(CupertinoIcons.eyeglasses)
 												),
-												if (ImageboardRegistry.instance.count > 1) Padding(
+												if (ImageboardRegistry.instance.count > 1 && !isDetailPaneForSameBoard) Padding(
 													padding: const EdgeInsets.only(right: 6),
 													child: ImageboardIcon(
 														boardName: widget.thread.board
@@ -1923,7 +1993,7 @@ class ThreadPageState extends State<ThreadPage> {
 													text: site.getWebUrl(
 														board: widget.thread.board,
 														threadId: widget.thread.id,
-														archiveName: archiveName
+														archiveName: archiveNameForUrl
 													),
 													type: "text",
 													sharePositionOrigin: _shareButtonKey.currentContext?.globalSemanticBounds,
@@ -2040,6 +2110,7 @@ class ThreadPageState extends State<ThreadPage> {
 														Visibility.maintain(
 															visible: !blocked,
 															child: RefreshableList<Post>(
+																onUpdateHapticFeedback: _onUpdateHapticFeedback,
 																filterableAdapter: (p) => p.isThread ? switch (persistentState.thread) {
 																	Thread t => (imageboard.key, t),
 																	null => (imageboard.key, p)
@@ -2052,8 +2123,8 @@ class ThreadPageState extends State<ThreadPage> {
 																key: _listKey,
 																sortMethods: zone.postSortingMethods,
 																id: '/${widget.thread.board}/${widget.thread.id}${persistentState.variant?.dataId ?? ''}',
-																disableUpdates: persistentState.disableUpdates && !(_highlightPosts.isNotEmpty || persistentState.upgradedStubPostIds.data.isNotEmpty || switch ((persistentState.treeSplitId, persistentState.thread?.posts_)) {
-																	(int treeSplitId, List<Post> posts) => treeSplitId < posts.fold(0, (m, p) => max(m, p.id)),
+																disableUpdates: persistentState.disableUpdates && !(_highlightPosts.isNotEmpty || persistentState.treeBatchOverrides.any((batch) => batch.data.isNotEmpty) || switch ((persistentState.treeBatchBoundaries, persistentState.thread?.posts_)) {
+																	(List<int> boundaries, List<Post> posts) when boundaries.isNotEmpty => boundaries.first < posts.fold(0, (m, p) => max(m, p.id)),
 																	_ => false
 																}),
 																autoUpdateDuration: persistentState.disableUpdates ? null : autoUpdateDuration,
@@ -2172,12 +2243,24 @@ class ThreadPageState extends State<ThreadPage> {
 																	collapsedItemsShowBody: treeModeCollapsedPostsShowBody,
 																	repliesToOPAreTopLevel: treeModeRepliesToOPAreTopLevel,
 																	newRepliesAreLinear: treeModeNewRepliesAreLinear,
-																	initialTreeSplitId: persistentState.treeSplitId,
-																	initialUpgradedStubPostIds: persistentState.upgradedStubPostIds.data,
-																	onTreeSplitIdChanged: (newId, upgradedStubPostIds) {
-																		persistentState.treeSplitId = newId;
-																		persistentState.upgradedStubPostIds.data.clear();
-																		persistentState.upgradedStubPostIds.data.addAll(upgradedStubPostIds);
+																	initialTreeBatchBoundaries: persistentState.treeBatchBoundaries,
+																	getTreeBatchOverrides: () => persistentState.treeBatchOverrides.map((batch) => batch.data),
+																	onTreeBatchBoundariesChanged: (newBoundaries, treeBatchOverrides) {
+																		persistentState.treeBatchBoundaries = newBoundaries;
+																		persistentState.treeBatchOverrides = [
+																			for (final ids in treeBatchOverrides) EfficientlyStoredIntSet(ids)
+																		];
+																		final acceptedPosts = _listController.state?.originalList;
+																		if (treeModeNewRepliesAreLinear && acceptedPosts != null) {
+																			// A boundary can advance before watcher arrivals reach the
+																			// list. Keep those missing/stub -> body arrivals in the open batch.
+																			final oldPosts = {for (final post in acceptedPosts) post.id: post};
+																			for (final post in persistentState.thread?.postsToShow ?? const <Post>[]) {
+																				if (!post.isStub && oldPosts[post.id]?.isStub != false) {
+																					persistentState.recordTreeLateArrival(post.id);
+																				}
+																			}
+																		}
 																		runWhenIdle(const Duration(milliseconds: 500), persistentState.save);
 																	},
 																	initialCollapsedItems: persistentState.collapsedItems,
@@ -2242,14 +2325,20 @@ class ThreadPageState extends State<ThreadPage> {
 																					_limitCounter(persistentState.thread!.currentPage!, context.read<Persistence>().getBoard(widget.thread.board).pageCount),
 																					const Spacer()
 																				],
-																				if (persistentState.thread!.isArchived || persistentState.thread!.isDeleted) ...[
+																				if (persistentState.thread!.isArchived || persistentState.thread!.isDeleted || persistentState.thread!.archiveName != null) ...[
 																					GestureDetector(
 																						behavior: HitTestBehavior.opaque,
 																						onTap: _switchToLive,
 																						child: Row(
 																							children: [
-																								Icon(persistentState.thread!.isDeleted ? CupertinoIcons.trash : CupertinoIcons.archivebox, applyTextScaling: true),
-																								const SizedBox(width: 8),
+																								if (persistentState.thread!.isDeleted) const Padding(
+																									padding: EdgeInsets.only(right: 8),
+																									child: Icon(CupertinoIcons.trash, applyTextScaling: true)
+																						 		)
+																								else if (persistentState.thread!.isArchived) const Padding(
+																									padding: EdgeInsets.only(right: 8),
+																									child: Icon(CupertinoIcons.archivebox, applyTextScaling: true)
+																						 		),
 																								Text(persistentState.thread!.archiveName ?? (persistentState.thread!.isDeleted ? 'Deleted' : 'Archived'))
 																							]
 																						)
@@ -2262,18 +2351,19 @@ class ThreadPageState extends State<ThreadPage> {
 																),
 																remedies: {
 																	if (site.archives.isNotEmpty) ThreadNotFoundException: ('Try archive', () async {
-																		persistentState.useArchive = true;
+																		_archiveToLoad = '';
 																		await persistentState.save();
 																	})
 																},
 																listUpdater: (options) async {
 																	if (persistentState.disableUpdates && _listController.state?.originalList != null) {
 																		if (options.source.manual) {
-																			await Future.delayed(const Duration(milliseconds: 650));
 																			// This is just to clear highlighted posts / resort tree on archived threads
 																			_highlightPosts.clear();
 																			_listController.state?.forceRebuildId++; // To force widgets to re-build and re-compute [highlight]
 																			Future.microtask(() => setState(() {}));
+																			// Keep the refresh indicator visible on archived threads.
+																			await Future.delayed(const Duration(milliseconds: 650));
 																		}
 																		return null;
 																	}
@@ -2303,9 +2393,10 @@ class ThreadPageState extends State<ThreadPage> {
 																				_showGallery(initialAttachment: attachment);
 																			},
 																			hideThumbnails: options.hideThumbnails,
+																			knownTreeChildCount: options.knownTreeChildCount,
 																			highlightReplyCount: settings.showHotPostsInScrollbar && !site.supportsPostUpvotes ? _hotPostIds.contains(post.id) : false,
 																			baseOptions: PostSpanRenderOptions(
-																				highlightPattern: options.queryPattern
+																				highlightPatterns: options.highlightPatterns
 																			),
 																			highlight: _shouldHighlightPost(post.id),
 																			onTap: options.queryPattern != null ? () async {
@@ -2323,12 +2414,13 @@ class ThreadPageState extends State<ThreadPage> {
 																	required Post? value,
 																	required Set<int> collapsedChildIds,
 																	required bool loading,
-																	required double? peekContentHeight,
-																	required List<ParentAndChildIdentifier>? stubChildIds,
-																	required bool alreadyDim
+																	required bool showBody,
+																	required List<int>? stubChildIds,
+																	required bool dim,
+																	required bool showChildCount
 																}) {
 																	if ((value?.id ?? 0).isNegative) {
-																		return Row(
+																		final summary = Row(
 																			mainAxisAlignment: MainAxisAlignment.center,
 																			children: [
 																				const Icon(CupertinoIcons.doc, applyTextScaling: true),
@@ -2343,20 +2435,23 @@ class ThreadPageState extends State<ThreadPage> {
 																				const Icon(CupertinoIcons.arrow_up_down, applyTextScaling: true)
 																			]
 																		);
+																		return dim ? Opacity(opacity: 0.5, child: summary) : summary;
 																	}
 																	final newCount = collapsedChildIds.where((id) => (_highlightPosts[id] ?? _kHighlightZero) > _kHighlightZero).length;
 																	final unseenCount = collapsedChildIds.where(persistentState.unseenPostIds.data.contains).length;
 																	final isDeletedStub = value != null && value.isDeleted && value.text.isEmpty && value.attachments.isEmpty;
-																	if (peekContentHeight != null && value != null) {
+																	if (showBody && value != null) {
 																		final style = TextStyle(
 																			color: theme.secondaryColor,
 																			fontWeight: FontWeight.bold,
 																			fontVariations: CommonFontVariations.bold
 																		);
-																		final post = Builder(
+																		return Builder(
 																			builder: (context) => PostRow(
 																				post: value,
-																				dim: !alreadyDim && (isDeletedStub || peekContentHeight.isFinite),
+																				onTap: context.read<DefaultOnTapCallback?>()?.onTap,
+																				showReplyCount: showChildCount,
+																				dim: isDeletedStub || dim,
 																				highlight: _shouldHighlightPost(value.id),
 																				onThumbnailTap: (attachment) {
 																					_showGallery(initialAttachment: attachment);
@@ -2384,37 +2479,34 @@ class ThreadPageState extends State<ThreadPage> {
 																				)
 																			)
 																		);
-																		return IgnorePointer(
-																			ignoring: peekContentHeight.isFinite,
-																			child: ConstrainedBox(
-																				constraints: BoxConstraints(
-																					maxHeight: peekContentHeight
-																				),
-																				child: post
-																			)
-																		);
 																	}
 																	const style = TextStyle(fontSize: 16);
-																	return IgnorePointer(
+																	final summary = IgnorePointer(
 																		child: Container(
 																			width: double.infinity,
 																			padding: const EdgeInsets.all(8),
-																			// TODO: The below?
-																			color: switch (([value?.id ?? -1, ...(stubChildIds?.map((x) => x.childId) ?? <int>[])]).fold(0.0, (t, i) => max(t, _shouldHighlightPost(i)))) {
+																			// A loading row can briefly outlive the stubs it represents.
+																			color: switch (([
+																				if (value != null) value.id,
+																				...(stubChildIds ?? <int>[]).where((id) => zone.findPost(id)?.isStub != false)
+																			]).fold(0.0, (t, i) => max(t, _shouldHighlightPost(i)))) {
 																				0.0 => null,
 																				double x => theme.primaryColorWithBrightness(0.1 * x)
 																			},
 																			child: Row(
 																				children: [
 																					if (value != null) Expanded(
-																						child: Text.rich(
-																							buildPostInfoRow(
-																								post: value,
-																								isYourPost: persistentState.youIds.contains(value.id),
-																								settings: settings,
-																								theme: theme,
-																								context: context,
-																								zone: zone
+																						child: Padding(
+																							padding: const EdgeInsets.only(right: 8),
+																							child: Text.rich(
+																								buildPostInfoRow(
+																									post: value,
+																									isYourPost: persistentState.youIds.contains(value.id),
+																									settings: settings,
+																									theme: theme,
+																									context: context,
+																									zone: zone
+																								)
 																							)
 																						)
 																					)
@@ -2434,19 +2526,21 @@ class ThreadPageState extends State<ThreadPage> {
 																						'${collapsedChildIds.length}${collapsedChildIds.contains(-1) ? '+' : ''} ',
 																						style: style
 																					),
-																					if (unseenCount > 0) Text(
-																						'($unseenCount unseen) ',
-																						style: style
-																					)
-																					else if (newCount > 0) Text(
-																						'($newCount new) ',
-																						style: style
-																					),
+																					if (value != null)
+																						if (unseenCount > 0) Text(
+																							collapsedChildIds.length == unseenCount ? ' unseen ' : '($unseenCount unseen) ',
+																							style: style
+																						)
+																						else if (newCount > 0) Text(
+																							collapsedChildIds.length == newCount ? ' new ' : '($newCount new) ',
+																							style: style
+																						),
 																					const Icon(CupertinoIcons.chevron_down, size: 18, applyTextScaling: true)
 																				]
 																			)
 																		)
 																	);
+																	return dim ? Opacity(opacity: 0.5, child: summary) : summary;
 																},
 																filterHint: 'Search in thread',
 																injectBelowScrollbar: settings.showYousInScrollbar ? Positioned(
@@ -2458,7 +2552,11 @@ class ThreadPageState extends State<ThreadPage> {
 																			persistentState: persistentState,
 																			listController: _listController,
 																			hotPostIds: settings.showHotPostsInScrollbar ? _hotPostIds : const {},
-																			highlightedPostIds: _listController.items.where((i) => i.highlighted).map((i) => i.id).toSet()
+																			highlightedPostIds: {
+																				for (final i in _listController.items)
+																					if (i.highlighted case final highlighted?)
+																						i.id: highlighted
+																			}
 																		)
 																	)
 																) : null
@@ -2536,7 +2634,9 @@ class ThreadPageState extends State<ThreadPage> {
 																		ensureAllTranslatedError: _ensureAllTranslatedError,
 																		resetEnsureAllTranslatedError: () => setState(() {
 																			_ensureAllTranslatedError = null;
-																		})
+																		}),
+																		archiveToLoad: _archiveToLoad,
+																		loadFromArchive: loadFromArchive
 																	)
 																)
 															)
@@ -2631,6 +2731,8 @@ class _ThreadPositionIndicator extends StatefulWidget {
 	final Future<void> Function(List<Post>, {required bool interactive}) ensureAllTranslated;
 	final (Object, StackTrace)? ensureAllTranslatedError;
 	final VoidCallback resetEnsureAllTranslatedError;
+	final String? archiveToLoad;
+	final ValueChanged<String?> loadFromArchive;
 	
 	const _ThreadPositionIndicator({
 		required this.persistentState,
@@ -2659,6 +2761,8 @@ class _ThreadPositionIndicator extends StatefulWidget {
 		required this.ensureAllTranslated,
 		required this.ensureAllTranslatedError,
 		required this.resetEnsureAllTranslatedError,
+		required this.archiveToLoad,
+		required this.loadFromArchive,
 		this.developerModeButtons = const [],
 		Key? key
 	}) : super(key: key);
@@ -2744,17 +2848,17 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 		}
 		// TODO: Determine if this needs to be / can be memoized
 		for (int i = 0; i < items.length - 1; i++) {
-			if (widget.listController.isItemHidden(items[i]).isDuplicate) {
+			if (items[i].isSyntheticParentOfId != null || widget.listController.isItemHidden(items[i]).isDuplicate) {
 				continue;
 			}
 			if (i > lastVisibleIndex) {
 				if (items[i].representsKnownStubChildren.isNotEmpty) {
 					for (final stubChild in items[i].representsKnownStubChildren) {
-						if (widget.persistentState.unseenPostIds.data.contains(stubChild.childId)) {
-							whiteBelow.add(stubChild.childId);
+						if (widget.persistentState.unseenPostIds.data.contains(stubChild)) {
+							whiteBelow.add(stubChild);
 						}
 						else {
-							greyBelow.add(stubChild.childId);
+							greyBelow.add(stubChild);
 						}
 					}
 				}
@@ -2776,8 +2880,8 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 			else if (i < firstVisibleIndex) {
 				if (items[i].representsKnownStubChildren.isNotEmpty) {
 					for (final stubChild in items[i].representsKnownStubChildren) {
-						if (widget.persistentState.unseenPostIds.data.contains(stubChild.childId)) {
-							whiteAbove.add(stubChild.childId);
+						if (widget.persistentState.unseenPostIds.data.contains(stubChild)) {
+							whiteAbove.add(stubChild);
 						}
 					}
 				}
@@ -2796,18 +2900,18 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 			else if (i > lastVisibleIndex) {
 				greyBelow.add(items[i].item.id);
 				for (final stubChild in items[i].representsKnownStubChildren) {
-					greyBelow.add(stubChild.childId);
+					greyBelow.add(stubChild);
 				}
 			}
 		}
 		if (!items.last.filterCollapsed) {
 			if (items.last.representsKnownStubChildren.isNotEmpty) {
 				for (final stubChild in items.last.representsKnownStubChildren) {
-					if (widget.persistentState.unseenPostIds.data.contains(stubChild.childId)) {
-						whiteBelow.add(stubChild.childId);
+					if (widget.persistentState.unseenPostIds.data.contains(stubChild)) {
+						whiteBelow.add(stubChild);
 					}
 					else {
-						greyBelow.add(stubChild.childId);
+						greyBelow.add(stubChild);
 					}
 				}
 			}
@@ -3017,8 +3121,8 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 			if (lastVisibleIndex != -1) {
 				final markAsRead = widget.listController.items
 														.skip(lastVisibleIndex + 1)
-														.where((p) => !widget.listController.isItemHidden(p).isHidden && p.representsUnloadedPages.isEmpty)
-														.expand((p) => [p.item.id, ...p.representsKnownStubChildren.map((s) => s.childId)])
+														.where((p) => p.isSyntheticParentOfId == null && !widget.listController.isItemHidden(p).isHidden && p.representsUnloadedPages.isEmpty)
+														.expand((p) => [p.item.id, ...p.representsKnownStubChildren])
 														.toSet();
 				widget.persistentState.unseenPostIds.data.removeAll(markAsRead);
 				widget.persistentState.lastSeenPostId = markAsRead.fold<int>(0, max);
@@ -3035,7 +3139,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 			});
 			final imageboard = context.read<Imageboard>();
 			final attachments = widget.listController.items.expand((item) {
-				if (item.representsStubChildren || widget.listController.isItemHidden(item).isDuplicate) {
+				if (item.isSyntheticParentOfId != null || item.representsStubChildren || widget.listController.isItemHidden(item).isDuplicate) {
 					return const <TaggedAttachment>[];
 				}
 				return item.item.attachments.map((a) => TaggedAttachment(
@@ -3090,7 +3194,6 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 		final postSortingMethod = widget.persistentState.effectivePostSortingMethod;
 		final poll = widget.thread?.poll;
 		final site = context.watch<ImageboardSite>();
-		final persistence = context.watch<Persistence>();
 		return Stack(
 			alignment: widget.reversed ? Alignment.bottomLeft : Alignment.bottomRight,
 			children: [
@@ -3188,71 +3291,17 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 												if (site.archives.isEmpty) [('Archive', const Icon(CupertinoIcons.archivebox, size: 19, applyTextScaling: true), null)]
 												else [
 													if (site.archives.length > 1) ('', const Icon(CupertinoIcons.gear, size: 19, applyTextScaling: true), () async {
-														final archives = await modalLoad(context, 'Scanning archives...', (controller) async {
-															return (await Future.wait(
-																site.archives.map(
-																	(s) async {
-																		if (persistence.browserState.disabledArchiveNames.contains(s.name)) {
-																			return (s, <ImageboardBoard>[]);
-																		}
-																		return (s, await s.getBoards(priority: RequestPriority.interactive));
-																	}
-																)
-															)).tryMap((e) {
-																if (e.$2.any((b) => b.boardKey == widget.persistentState.boardKey)) {
-																	return e.$1;
-																}
-																return null;
-															}).toList();
-														});
-														if (!context.mounted) {
-															return;
-														}
-														if (archives.isEmpty) {
-															showToast(
-																context: context,
-																message: 'Board not archived',
-																icon: CupertinoIcons.exclamationmark_triangle
-															);
-															return;
-														}
-														final archive = await showAdaptiveDialog<ImageboardSiteArchive>(
-															context: context,
-															barrierDismissible: true,
-															builder: (context) => AdaptiveAlertDialog(
-																title: const Text('Select archive'),
-																actions: [
-																	for (final a in archives) AdaptiveDialogAction(
-																		onPressed: () => Navigator.pop(context, a),
-																		child: Text(a.name)
-																	),
-																	AdaptiveDialogAction(
-																		onPressed: () => Navigator.pop(context),
-																		child: const Text('Cancel')
-																	)
-																]
-															)
-														);
-														if (archive != null) {
+														final archiveName = await pickArchive(context, context.read<Imageboard>(), [widget.persistentState.boardKey.s]);
+														if (archiveName != null) {
 															// Dreadful hack
-															widget.persistentState.thread?.archiveName = archive.name;
-															widget.persistentState.useArchive = true;
-															widget.persistentState.save();
-															setState(() {});
-															widget.listController.blockAndUpdate();
+															widget.loadFromArchive(archiveName);
 														}
 													}),
-													if (widget.persistentState.useArchive) ('Live', const ImageboardIcon(applyTextScaling: true), () {
-														widget.persistentState.useArchive = false;
-														widget.persistentState.save();
-														setState(() {});
-														widget.listController.blockAndUpdate();
+													if (widget.archiveToLoad != null) ('Live', const ImageboardIcon(applyTextScaling: true), () {
+														widget.loadFromArchive(null);
 													})
 													else ('Archive', const Icon(CupertinoIcons.archivebox, size: 19, applyTextScaling: true), () async {
-														widget.persistentState.useArchive = true;
-														widget.persistentState.save();
-														setState(() {});
-														widget.listController.blockAndUpdate();
+														widget.loadFromArchive('');
 													})
 												],
 												if (widget.persistentState.autoTranslate) [('Original', const Icon(Icons.translate, size: 19, applyTextScaling: true), () {
@@ -3413,7 +3462,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 														}
 														int targetIndex = widget.listController.items.toList().asMap().entries.tryFirstWhere((entry) {
 															return entry.key > lastVisibleIndex &&
-																(widget.persistentState.unseenPostIds.data.contains(entry.value.item.id) || entry.value.representsKnownStubChildren.any((id) => widget.persistentState.unseenPostIds.data.contains(id.childId))) &&
+																(widget.persistentState.unseenPostIds.data.contains(entry.value.item.id) || entry.value.representsKnownStubChildren.any(widget.persistentState.unseenPostIds.data.contains)) &&
 																!entry.value.filterCollapsed;
 														})?.key ?? -1;
 														if (targetIndex != -1) {
@@ -3602,7 +3651,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 												}
 											)
 										),
-										if (!widget.blocked && (widget.persistentState.thread?.archiveName != null || (widget.persistentState.thread?.isArchived ?? widget.persistentState.useArchive))) AnimatedBuilder(
+										if (!widget.blocked && (widget.persistentState.thread?.archiveName != null || (widget.persistentState.thread?.isArchived ?? widget.archiveToLoad != null))) AnimatedBuilder(
 											animation: widget.listController.scrollController ?? const AlwaysStoppedAnimation(null),
 											builder: (context, child) => AnimatedCrossFade(
 												firstChild: child!,
@@ -3634,6 +3683,10 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 										],
 										if (!widget.blocked && (widget.persistentState.thread?.isSticky ?? false)) ...[
 											Icon(CupertinoIcons.pin, color: theme.primaryColor.withValues(alpha: 0.5), applyTextScaling: true),
+											const SizedBox(width: 8)
+										],
+										if (!widget.blocked && (widget.persistentState.thread?.stickyReplyCap != null)) ...[
+											Icon(CupertinoIcons.repeat, color: theme.primaryColor.withValues(alpha: 0.5), applyTextScaling: true),
 											const SizedBox(width: 8)
 										],
 										if (widget.listController.state?.error case ValueListenable<(Object, StackTrace)?> listenable when !widget.blocked && widget.listController.itemsLength > 0) ValueListenableBuilder(
@@ -3687,7 +3740,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 																				constraints: const BoxConstraints(maxWidth: 200),
 																					child: Text(switch (error.$1) {
 																						ThreadNotFoundException() => '404',
-																						Object obj => obj.toStringDio()
+																						Object obj => obj.toStringDioShort()
 																					}, style: TextStyle(
 																						color: theme.backgroundColor
 																					), maxLines: 1, overflow: TextOverflow.ellipsis)
@@ -3976,14 +4029,14 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 													final firstVisibleIndex = widget.listController.firstVisibleIndex;
 													int targetIndex = widget.listController.items.toList().asMap().entries.tryLastWhere((entry) {
 														return entry.key < firstVisibleIndex &&
-															(widget.persistentState.unseenPostIds.data.contains(entry.value.item.id) || entry.value.representsKnownStubChildren.any((id) => widget.persistentState.unseenPostIds.data.contains(id.childId))) &&
-															!widget.listController.isItemHidden(entry.value).isDuplicate &&
+															(widget.persistentState.unseenPostIds.data.contains(entry.value.item.id) || entry.value.representsKnownStubChildren.any(widget.persistentState.unseenPostIds.data.contains)) &&
+															entry.value.isSyntheticParentOfId == null && !widget.listController.isItemHidden(entry.value).isDuplicate &&
 															// First try to find a non-stub
 															!entry.value.representsStubChildren;
 													})?.key ?? widget.listController.items.toList().asMap().entries.tryLastWhere((entry) {
 														return entry.key < firstVisibleIndex &&
-															(widget.persistentState.unseenPostIds.data.contains(entry.value.item.id) || entry.value.representsKnownStubChildren.any((id) => widget.persistentState.unseenPostIds.data.contains(id.childId))) &&
-															!widget.listController.isItemHidden(entry.value).isDuplicate;
+															(widget.persistentState.unseenPostIds.data.contains(entry.value.item.id) || entry.value.representsKnownStubChildren.any(widget.persistentState.unseenPostIds.data.contains)) &&
+															entry.value.isSyntheticParentOfId == null && !widget.listController.isItemHidden(entry.value).isDuplicate;
 													})?.key ?? -1;
 													if (targetIndex != -1) {
 														widget.resetLayoutIndexes();
@@ -4131,7 +4184,7 @@ class _ThreadScrollbar extends StatefulWidget {
 	final PersistentThreadState persistentState;
 	final RefreshableListController<Post> listController;
 	final Set<int> hotPostIds;
-	final Set<int> highlightedPostIds;
+	final Map<int, HighlightColor> highlightedPostIds;
 
 	const _ThreadScrollbar({
 		required this.persistentState,
@@ -4234,7 +4287,7 @@ class _ThreadScrollbarState extends State<_ThreadScrollbar> {
 					items: widget.listController.items.toList(),
 					youIds: widget.persistentState.youIds.toSet(),
 					replyIdsToYou: widget.persistentState.replyIdsToYou()?.toSet() ?? const {},
-					highlightedIds: widget.highlightedPostIds,
+					highlightedIds: widget.highlightedPostIds.map((k, v) => MapEntry(k, v.resolve(context))),
 					hotIds: widget.hotPostIds,
 					theme: theme
 				),
@@ -4256,7 +4309,7 @@ class _ThreadScrollbarCustomPainter extends CustomPainter {
 	final List<RefreshableListItem<Post>> items;
 	final Set<int> youIds;
 	final Set<int> replyIdsToYou;
-	final Set<int> highlightedIds;
+	final Map<int, Color> highlightedIds;
 	final Set<int> hotIds;
 	final SavedTheme theme;
 
@@ -4280,7 +4333,7 @@ class _ThreadScrollbarCustomPainter extends CustomPainter {
 		}
 		final youPaint = ui.Paint()..color = theme.secondaryColor;
 		final replyToYouPaint = ui.Paint()..color = theme.secondaryColor.towardsBlack(0.5);
-		final highlightedPaint = ui.Paint()..color = theme.secondaryColor;
+		final highlightedPaints = <Color, Paint>{};
 		final hotPaint = ui.Paint()..color = theme.secondaryColor.shiftHue(90);
 		canvas.saveLayer(null, Paint()..color = Colors.white.withValues(alpha: 0.5)..blendMode = BlendMode.multiply);
 		final hd = size.height / (items.length + 1);
@@ -4291,8 +4344,8 @@ class _ThreadScrollbarCustomPainter extends CustomPainter {
 			if (replyIdsToYou.contains(item.id)) {
 				return replyToYouPaint;
 			}
-			if (highlightedIds.contains(item.id)) {
-				return highlightedPaint;
+			if (highlightedIds[item.id] case final color?) {
+				return highlightedPaints[color] ??= ui.Paint()..color = color;
 			}
 			if (hotIds.contains(item.id)) {
 				return hotPaint;
@@ -4359,7 +4412,7 @@ class _ThreadScrollbarCustomPainter extends CustomPainter {
 		return
 			!setEquals(youIds, oldDelegate.youIds) ||
 			!setEquals(replyIdsToYou, oldDelegate.replyIdsToYou) ||
-			!setEquals(highlightedIds, oldDelegate.highlightedIds) ||
+			!mapEquals(highlightedIds, oldDelegate.highlightedIds) ||
 			!setEquals(hotIds, oldDelegate.hotIds) ||
 			!listEquals(items, oldDelegate.items) ||
 			theme != oldDelegate.theme;

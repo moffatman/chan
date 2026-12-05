@@ -8,7 +8,6 @@ import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/screen_size_hacks.dart';
 import 'package:chan/services/settings.dart';
-import 'package:chan/services/theme.dart';
 import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
@@ -89,6 +88,7 @@ extension _Metadata on ImageboardBoardPopularityType {
 class BoardSwitcherPage extends StatefulWidget {
 	final bool Function(Imageboard imageboard)? filterImageboards;
 	final String? initialImageboardKey;
+	final String? initialBoardName;
 	final bool currentlyPickingFavourites;
 	final bool allowPickingWholeSites;
 	final bool allowDevsite;
@@ -97,6 +97,7 @@ class BoardSwitcherPage extends StatefulWidget {
 		this.currentlyPickingFavourites = false,
 		this.filterImageboards,
 		this.initialImageboardKey,
+		this.initialBoardName,
 		this.allowPickingWholeSites = false,
 		this.allowDevsite = false,
 		Key? key
@@ -124,13 +125,11 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 	late final ValueNotifier<Color?> _backgroundColor;
 	int _pointersDownCount = 0;
 	bool _popping = false;
-	bool _poppingWithSelected = false;
 	int _selectedIndex = 0;
 	bool _showSelectedItem = isOnMac;
 	late TextEditingController _textEditingController;
 	late StreamSubscription<BoxEvent> _boardsBoxSubscription;
 	final Map<ImageboardScoped<ImageboardBoard?>, BuildContext> _contexts = {};
-	VerticalDirection? _originalSlowScrollDirection;
 
 	static const _kRowHeight = 64.0;
 	static const _kMaxCrossAxisExtent = 125.0;
@@ -245,9 +244,17 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 		}
 		ImageboardRegistry.instance.addListener(_onImageboardRegistryUpdate);
 		_boardsBoxSubscription = Persistence.sharedBoardsBox.watch().listen(_onBoardsBoxUpdate);
-		_originalSlowScrollDirection = ScrollTracker.instance.slowScrollDirection.value;
-		ScrollTracker.instance.slowScrollDirection.value = VerticalDirection.down;
 		_textEditingController = TextEditingController();
+	}
+
+	@override
+	void didChangeDependencies() {
+		super.didChangeDependencies();
+		if (TickerMode.valuesOf(context).enabled) {
+			ScrollTracker.instance.hideTabPopup(this);
+		} else {
+			ScrollTracker.instance.showTabPopup(this);
+		}
 	}
 
 	void _onImageboardRegistryUpdate() {
@@ -344,7 +351,7 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 		}
 		final matchingOtherImageboards = {
 			for (final (str: keyword, fin: _) in keywords)
-				keyword: allImageboards.where((i) => i != currentImageboard && (i.site.name.toLowerCase().contains(keyword) || (i.site.name.looksForeign && i.site.baseUrl.contains(keyword)))).toSet()
+				keyword: allImageboards.where((i) => i != currentImageboard && (i.site.name.toLowerCase().contains(keyword) || (i.site.name.looksForeign && i.site.baseUrl.contains(keyword)) || (!i.site.supportsMultipleBoards && i.site.formatBoardNameShort('').toLowerCase().contains(keyword)))).toSet()
 		};
 		final imageboards = allImageboards.toList();
 		imageboards.sort((a, b) => (imageboardUsage[b.key] ?? 0) - (imageboardUsage[a.key] ?? 0));
@@ -365,11 +372,25 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 			if (!settings.showBoard(board.item)) {
 				return null;
 			}
-			final target = board.item.boardKey.s.nonEmptyOrNull ?? board.imageboard.site.name.toLowerCase();
+			final targets = [board.item.boardKey.s.nonEmptyOrNull ?? board.imageboard.site.name.toLowerCase()];
+			if (!board.imageboard.site.supportsMultipleBoards) {
+				final shortName = board.imageboard.site.formatBoardNameShort('');
+				if (shortName != board.imageboard.site.name) {
+					targets.add(shortName.toLowerCase());
+				}
+			}
 			_ExactMatchType? exactMatch;
 			int bestMatchIndex = -1;
 			for (final (str: keyword, fin:isEnd) in keywords) {
-				final matchIndex = target.indexOf(keyword);
+				int matchIndex = -1;
+				int matchLength = -1;
+				for (final target in targets) {
+					final targetMatchIndex = target.indexOf(keyword);
+					if (matchIndex == -1 || (targetMatchIndex != -1 && targetMatchIndex < matchIndex)) {
+						matchIndex = targetMatchIndex;
+						matchLength = target.length;
+					}
+				}
 				if (
 					!(
 						// Name match
@@ -382,7 +403,7 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 				) {
 					return null;
 				}
-				if (matchIndex == 0 && target.length == keyword.length) {
+				if (matchIndex == 0 && matchLength == keyword.length) {
 					bestMatchIndex = 0;
 					exactMatch = isEnd ? _ExactMatchType.finalizedMatch : _ExactMatchType.match;
 				}
@@ -578,7 +599,6 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 			return;
 		}
 		_popping = true;
-		_poppingWithSelected = true;
 		if (item.imageboard.persistence.maybeGetBoard(item.item.name) == null) {
 			// In case it is found by typeahead or something
 			await item.imageboard.persistence.setBoard(item.item.name, item.item);
@@ -591,7 +611,8 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 	@override
 	Widget build(BuildContext context) {
 		final settings = context.watch<Settings>();
-		_backgroundColor.value ??= ChanceTheme.backgroundColorOf(context);
+		final theme = context.watch<SavedTheme>();
+		_backgroundColor.value ??= theme.backgroundColor;
 		final List<ImageboardScoped<ImageboardBoard?>> filteredBoards = getFilteredBoards().map((x) => x.nullify).toList();
 		if (!widget.currentlyPickingFavourites) {
 			// Add a dummy entry at the end to suggest switching to search
@@ -951,9 +972,11 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 									final board = filteredBoards[i].item;
 									final imageboard = filteredBoards[i].imageboard;
 									final isSelected = _showSelectedItem && i == effectiveSelectedIndex;
+									final isCurrent = imageboard.key == widget.initialImageboardKey && board?.name == widget.initialBoardName;
 									final popularityType = filteredBoards[i].imageboard.site.boardPopularityType;
 									final Widget child;
 									if (board != null) {
+										final color = board.isWorksafe ? Colors.blue.withValues(alpha: isSelected ? 0.3 : 0.1) : Colors.red.withValues(alpha: isSelected ? 0.3 : 0.1);
 										child = ContextMenu(
 											backgroundColor: Colors.transparent,
 											actions: [
@@ -985,80 +1008,92 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 											],
 											child: CupertinoButton(
 												padding: EdgeInsets.zero,
-												child: Container(
-													padding: const EdgeInsets.all(4),
-													height: _kRowHeight,
-													decoration: BoxDecoration(
-														borderRadius: const BorderRadius.all(Radius.circular(4)),
-														color: board.isWorksafe ? Colors.blue.withValues(alpha: isSelected ? 0.3 : 0.1) : Colors.red.withValues(alpha: isSelected ? 0.3 : 0.1)
-													),
-													child: Stack(
-														fit: StackFit.expand,
-														children: [
-															Row(
-																crossAxisAlignment: CrossAxisAlignment.center,
-																children: [
-																	const SizedBox(width: 16),
-																	ImageboardIcon(
-																		imageboardKey: imageboard.key,
-																		board: board,
-																		size: 24
-																	),
-																	const SizedBox(width: 16),
-																	Expanded(
-																		child: Column(
+												child: ClipRRect(
+													borderRadius: const BorderRadius.all(Radius.circular(4)),
+													child: Container(
+														padding: const EdgeInsets.all(4),
+														height: _kRowHeight,
+														decoration: BoxDecoration(
+															color: isCurrent ? null : color,
+															boxShadow: isCurrent ? [
+																BoxShadow(
+																	color: color
+																),
+																BoxShadow(
+																	color: color.withValues(alpha: color.a * 2),
+																	spreadRadius: 0,
+																	blurRadius: 24
+																),
+															] : []
+														),
+														child: Stack(
+															fit: StackFit.expand,
+															children: [
+																Row(
+																	crossAxisAlignment: CrossAxisAlignment.center,
+																	children: [
+																		const SizedBox(width: 16),
+																		ImageboardIcon(
+																			imageboardKey: imageboard.key,
+																			board: board,
+																			size: 24
+																		),
+																		const SizedBox(width: 16),
+																		Expanded(
+																			child: Column(
+																				mainAxisSize: MainAxisSize.min,
+																				crossAxisAlignment: CrossAxisAlignment.stretch,
+																				children: [
+																					AutoSizeText(
+																						board.name.isNotEmpty ? imageboard.site.formatBoardName(board.name) : board.title,
+																						maxFontSize: 20,
+																						minFontSize: 13,
+																						maxLines: 1,
+																						textAlign: TextAlign.left,
+																						overflow: TextOverflow.ellipsis,
+																						style: isSelected ? CommonTextStyles.bold : null
+																					),
+																					if (board.name.isNotEmpty) AutoSizeText(
+																						board.title,
+																						maxFontSize: 15,
+																						minFontSize: 13,
+																						maxLines: 1,
+																						textAlign: TextAlign.left,
+																						overflow: TextOverflow.ellipsis
+																					),
+																				]
+																			)
+																		),
+																		const SizedBox(width: 16)
+																	]
+																),
+																if (imageboard.persistence.browserState.favouriteBoards.contains(board.boardKey) || popularityType != null) Align(
+																	alignment: Alignment.topRight,
+																	child: Padding(
+																		padding: const EdgeInsets.only(top: 4),
+																		child: Row(
 																			mainAxisSize: MainAxisSize.min,
-																			crossAxisAlignment: CrossAxisAlignment.stretch,
 																			children: [
-																				AutoSizeText(
-																					board.name.isNotEmpty ? imageboard.site.formatBoardName(board.name) : board.title,
-																					maxFontSize: 20,
-																					minFontSize: 13,
-																					maxLines: 1,
-																					textAlign: TextAlign.left,
-																					overflow: TextOverflow.ellipsis,
-																					style: isSelected ? CommonTextStyles.bold : null
-																				),
-																				if (board.name.isNotEmpty) AutoSizeText(
-																					board.title,
-																					maxFontSize: 15,
-																					minFontSize: 13,
-																					maxLines: 1,
-																					textAlign: TextAlign.left,
-																					overflow: TextOverflow.ellipsis
-																				),
+																				if (popularityType != null) ...[
+																					Icon(popularityType.icon, size: 15),
+																					const SizedBox(width: 2),
+																					Text(switch (board.popularity) {
+																						int count => formatCount(count),
+																						null => '—'
+																					}, style: const TextStyle(fontSize: 15)),
+																					const SizedBox(width: 4)
+																				],
+																				if (imageboard.persistence.browserState.favouriteBoards.contains(board.boardKey)) ...const [
+																					SizedBox(width: 4),
+																					Icon(CupertinoIcons.star_fill, size: 15),
+																					SizedBox(width: 4)
+																				]
 																			]
 																		)
-																	),
-																	const SizedBox(width: 16)
-																]
-															),
-															if (imageboard.persistence.browserState.favouriteBoards.contains(board.boardKey) || popularityType != null) Align(
-																alignment: Alignment.topRight,
-																child: Padding(
-																	padding: const EdgeInsets.only(top: 4),
-																	child: Row(
-																		mainAxisSize: MainAxisSize.min,
-																		children: [
-																			if (popularityType != null) ...[
-																				Icon(popularityType.icon, size: 15),
-																				const SizedBox(width: 2),
-																				Text(switch (board.popularity) {
-																					int count => formatCount(count),
-																					null => '—'
-																				}, style: const TextStyle(fontSize: 15)),
-																				const SizedBox(width: 4)
-																			],
-																			if (imageboard.persistence.browserState.favouriteBoards.contains(board.boardKey)) ...const [
-																				SizedBox(width: 4),
-																				Icon(CupertinoIcons.star_fill, size: 15),
-																				SizedBox(width: 4)
-																			]
-																		]
 																	)
 																)
-															)
-														]
+															]
+														)
 													)
 												),
 												onPressed: () {
@@ -1142,9 +1177,11 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 									final imageboard = item.imageboard;
 									final board = item.item;
 									final isSelected = _showSelectedItem && item == filteredBoards[effectiveSelectedIndex];
+									final isCurrent = imageboard.key == widget.initialImageboardKey && board?.name == widget.initialBoardName;
 									final popularityType = item.imageboard.site.boardPopularityType;
 									final Widget child;
 									if (board != null) {
+										final color = board.isWorksafe ? Colors.blue.withValues(alpha: isSelected ? 0.3 : 0.1) : Colors.red.withValues(alpha: isSelected ? 0.3 : 0.1);
 										child = ContextMenu(
 											backgroundColor: Colors.transparent,
 											actions: [
@@ -1176,68 +1213,80 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 											],
 											child: CupertinoButton(
 												padding: EdgeInsets.zero,
-												child: Container(
-													padding: const EdgeInsets.all(4),
-													decoration: BoxDecoration(
-														borderRadius: const BorderRadius.all(Radius.circular(4)),
-														color: board.isWorksafe ? Colors.blue.withValues(alpha: isSelected ? 0.3 : 0.1) : Colors.red.withValues(alpha: isSelected ? 0.3 : 0.1)
-													),
-													child: Column(
-														mainAxisAlignment: MainAxisAlignment.start,
-														crossAxisAlignment: CrossAxisAlignment.center,
-														children: [
-															Container(
-																padding: const EdgeInsets.all(2),
-																child: Row(
-																	children: [
-																		if (allImageboards.length > 1) Padding(
-																			padding: const EdgeInsets.only(left: 2),
-																			child: ImageboardIcon(
-																				imageboardKey: imageboard.key,
-																				board: board,
-																				size: 13
+												child: ClipRRect(
+													borderRadius: const BorderRadius.all(Radius.circular(4)),
+													child: Container(
+														padding: const EdgeInsets.all(4),
+														decoration: BoxDecoration(
+															color: isCurrent ? null : color,
+															boxShadow: isCurrent ? [
+																BoxShadow(
+																	color: color,
+																),
+																BoxShadow(
+																	color: color.withValues(alpha: color.a * 2),
+																	spreadRadius: 0,
+																	blurRadius: 48
+																),
+															] : []
+														),
+														child: Column(
+															mainAxisAlignment: MainAxisAlignment.start,
+															crossAxisAlignment: CrossAxisAlignment.center,
+															children: [
+																Container(
+																	padding: const EdgeInsets.all(2),
+																	child: Row(
+																		children: [
+																			if (allImageboards.length > 1) Padding(
+																				padding: const EdgeInsets.only(left: 2),
+																				child: ImageboardIcon(
+																					imageboardKey: imageboard.key,
+																					board: board,
+																					size: 13
+																				)
+																			),
+																			const Spacer(),
+																			if (popularityType != null) ...[
+																				Icon(popularityType.icon, size: 13),
+																				const SizedBox(width: 3),
+																				Text(switch (board.popularity) {
+																					int count => formatCount(count),
+																					null => '—'
+																				}, style: const TextStyle(fontSize: 13)),
+																				const SizedBox(width: 2)
+																			],
+																			if (imageboard.persistence.browserState.favouriteBoards.contains(board.boardKey)) const Padding(
+																				padding: EdgeInsets.only(right: 2),
+																				child: Icon(CupertinoIcons.star_fill, size: 15)
 																			)
-																		),
-																		const Spacer(),
-																		if (popularityType != null) ...[
-																			Icon(popularityType.icon, size: 13),
-																			const SizedBox(width: 3),
-																			Text(switch (board.popularity) {
-																				int count => formatCount(count),
-																				null => '—'
-																			}, style: const TextStyle(fontSize: 13)),
-																			const SizedBox(width: 2)
-																		],
-																		if (imageboard.persistence.browserState.favouriteBoards.contains(board.boardKey)) const Padding(
-																			padding: EdgeInsets.only(right: 2),
-																			child: Icon(CupertinoIcons.star_fill, size: 15)
+																		]
+																	)
+																),
+																if (board.name.isNotEmpty) Flexible(
+																	child: Center(
+																		child: AutoSizeText(
+																			imageboard.site.formatBoardName(board.name),
+																			textAlign: TextAlign.center,
+																			maxLines: 1,
+																			minFontSize: 0,
+																			style: isSelected ? CommonTextStyles.bold : null
 																		)
-																	]
-																)
-															),
-															if (board.name.isNotEmpty) Flexible(
-																child: Center(
-																	child: AutoSizeText(
-																		imageboard.site.formatBoardName(board.name),
-																		textAlign: TextAlign.center,
-																		maxLines: 1,
-																		minFontSize: 0,
-																		style: isSelected ? CommonTextStyles.bold : null
+																	)
+																),
+																if (board.title.isNotEmpty) Flexible(
+																	child: Center(
+																		child: AutoSizeText(
+																			board.title,
+																			maxFontSize: board.name.isNotEmpty ? 14 : double.infinity,
+																			maxLines: 2,
+																			textAlign: TextAlign.center,
+																			overflow: TextOverflow.ellipsis
+																		)
 																	)
 																)
-															),
-															if (board.title.isNotEmpty) Flexible(
-																child: Center(
-																	child: AutoSizeText(
-																		board.title,
-																		maxFontSize: board.name.isNotEmpty ? 14 : double.infinity,
-																		maxLines: 2,
-																		textAlign: TextAlign.center,
-																		overflow: TextOverflow.ellipsis
-																	)
-																)
-															)
-														]
+															]
+														)
 													)
 												),
 												onPressed: () {
@@ -1311,7 +1360,7 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 										child: Container(
 											decoration: BoxDecoration(
 												borderRadius: BorderRadius.circular(16),
-												color: ChanceTheme.backgroundColorOf(context)
+												color: theme.backgroundColor
 											),
 											padding: const EdgeInsets.all(16),
 											child: const Row(
@@ -1354,7 +1403,7 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 											child: Container(
 												decoration: BoxDecoration(
 													borderRadius: BorderRadius.circular(16),
-													color: ChanceTheme.backgroundColorOf(context)
+													color: theme.backgroundColor
 												),
 												padding: const EdgeInsets.all(16),
 												child: Row(
@@ -1447,6 +1496,6 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 		_textEditingController.dispose();
 		ImageboardRegistry.instance.removeListener(_onImageboardRegistryUpdate);
 		_boardsBoxSubscription.cancel();
-		ScrollTracker.instance.slowScrollDirection.value = _poppingWithSelected ? VerticalDirection.up : _originalSlowScrollDirection;
+		ScrollTracker.instance.showTabPopup(this);
 	}
 }
