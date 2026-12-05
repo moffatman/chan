@@ -704,6 +704,10 @@ class ThreadPageState extends State<ThreadPage> {
 					);
 				}
 			}
+			if (persistentState.savedTime != null) {
+				// Saved thread attachments should survive cache clearing
+				await AttachmentCache.cachePermanently(attachment);
+			}
 			_cached[attachment] = _AttachmentCachingStatus.cached;
 			_indicatorKey.currentState?.setState(() {});
 		}
@@ -714,6 +718,23 @@ class ThreadPageState extends State<ThreadPage> {
 				message: 'Skipped caching ${describeCount(count, 'file')} (${persistentState.thread?.archiveName ?? 'archive'} has rate limits)',
 				icon: CupertinoIcons.exclamationmark_circle
 			);
+		}
+	}
+
+	Future<void> _cacheAttachmentsPermanently() async {
+		final thread = persistentState.thread;
+		if (thread == null) {
+			return;
+		}
+		final attachments = <Attachment>{
+			...thread.attachments,
+			for (final post in thread.posts_) ...post.attachments_
+		};
+		for (final attachment in attachments) {
+			if (!mounted) {
+				break;
+			}
+			await AttachmentCache.cachePermanently(attachment);
 		}
 	}
 
@@ -1406,23 +1427,55 @@ class ThreadPageState extends State<ThreadPage> {
 					);
 				}
 			}
-			on ThreadNotFoundException {
-				if (site.archives.isEmpty) {
-					tmpPersistentState.thread?.isDeleted = true;
-					_listController.state?.forceRebuildId++;
-					setState(() {});
-					rethrow;
+			catch (e, st) {
+				if (e is ThreadNotFoundException && initiallyHintArchive != null && site.archives.isNotEmpty) {
+					newThread = await site.getThreadFromArchive(
+						widget.thread,
+						priority: _priority,
+						cancelToken: cancelToken,
+						archiveName: initiallyHintArchive,
+						isArchived: true
+					);
 				}
-				if (initiallyHintArchive == null) {
-					rethrow;
+				else {
+					final cached = firstLoad ? (tmpPersistentState.thread ?? await Persistence.getCachedThread(tmpPersistentState.imageboardKey, widget.thread.board, widget.thread.id)) : null;
+					if (cached != null && (e is ThreadNotFoundException || (settings.isNetworkDown && e is DioError))) {
+						// Deleted thread or no connectivity - fall back to last cached copy
+						if (e is ThreadNotFoundException) {
+							cached.isDeleted = true;
+							cached.isArchived = true;
+						}
+						newThread = cached;
+					}
+					else {
+						if (e is ThreadNotFoundException) {
+							if (site.archives.isEmpty) {
+								tmpPersistentState.thread?.isDeleted = true;
+								_listController.state?.forceRebuildId++;
+								setState(() {});
+							}
+							if (!firstLoad && tmpPersistentState.savedTime == null) {
+								// The thread just died in front of us. Warn that it won't
+								// be readable again unless it is saved for offline use.
+								showToast(
+									context: context,
+									icon: CupertinoIcons.trash,
+									message: 'Thread was deleted',
+									easyButton: (
+										'Save offline',
+										() {
+											tmpPersistentState.savedTime = DateTime.now();
+											tmpPersistentState.save();
+											_cacheAttachmentsPermanently();
+											setState(() {});
+										}
+									)
+								);
+							}
+						}
+						Error.throwWithStackTrace(e, st);
+					}
 				}
-				newThread = await site.getThreadFromArchive(
-					widget.thread,
-					priority: _priority,
-					cancelToken: cancelToken,
-					archiveName: initiallyHintArchive,
-					isArchived: true
-				);
 			}
 		}
 		if (!mounted) throw StateError('Thread page disposed');
@@ -1851,6 +1904,10 @@ class ThreadPageState extends State<ThreadPage> {
 												}
 												persistentState.thread ??= persistentState.imageboard?.site.getThreadFromCatalogCache(persistentState.identifier);
 												persistentState.save();
+												if (persistentState.savedTime != null) {
+													// Move already-cached attachments to permanent storage
+													_cacheAttachmentsPermanently();
+												}
 												setState(() {});
 											},
 											icon: Icon(persistentState.incognito ?
