@@ -540,30 +540,7 @@ class PostNodeSpan extends PostSpan {
 			}
 		}
 		if (stripTrailingNewline && renderChildren.isNotEmpty) {
-			InlineSpan doStrip(InlineSpan span) {
-				switch (span) {
-					case TextSpan(children: final children?) when children.isNotEmpty:
-						final newLast = doStrip(children.last);
-						if (identical(newLast, children.last)) {
-							return span;
-						}
-						final newChildren = children.toList(growable: false);
-						newChildren.last = newLast;
-						return span.copyWith(
-							children: Wrapper(newChildren)
-						);
-					case TextSpan(text: final text?) when text.isNotEmpty:
-						if (text.codeUnitAt(text.length - 1) != 0x0A) {
-							return span;
-						}
-						return span.copyWith(
-							text: Wrapper(text.substring(0, text.length - 1))
-						);
-					default:
-						return span;
-				}
-			}
-			renderChildren.last = doStrip(renderChildren.last);
+			renderChildren.last = renderChildren.last.stripTrailingNewline;
 		}
 		return TextSpan(
 			children: renderChildren
@@ -1015,10 +992,39 @@ class PostQuoteSpan extends PostSpanWithChild {
 
 	@override
 	InlineSpan build(context, post, zone, settings, theme, options) {
-		return child.build(context, post, zone, settings, theme, options.copyWith(
+		final built = child.build(context, post, zone, settings, theme, options.copyWith(
 			baseTextStyle: options.baseTextStyle.copyWith(color: theme.quoteColor),
 			showEmbeds: false
 		));
+		
+		if (!built.startsWith('>')) {
+			final withoutTrailingNewline = built.stripTrailingNewline;
+			return TextSpan(
+				children: [
+					WidgetSpan(
+						child: Container(
+							padding: const EdgeInsets.all(8),
+							decoration: BoxDecoration(
+								color: theme.barColor,
+								borderRadius: const BorderRadius.only(
+									topRight: Radius.circular(8),
+									bottomRight: Radius.circular(8)
+								),
+								border: Border(
+									left: BorderSide(color: theme.quoteColor, width: 5)
+								)
+							),
+							child: Text.rich(
+								withoutTrailingNewline,
+								textScaler: TextScaler.noScaling
+							)
+						)
+					),
+					if (!identical(built, withoutTrailingNewline)) const TextSpan(text: '\n')
+				]
+			);
+		}
+		return built;
 	}
 
 	@override

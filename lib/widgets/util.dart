@@ -2988,3 +2988,47 @@ class VeryFastSnappingPageScrollPhysics extends ScrollPhysics {
 mixin HapticRouteMixin<T> on PopupRoute<T> {
 
 }
+
+extension Inspection on InlineSpan {
+	InlineSpan get stripTrailingNewline {
+		final span = this;
+		switch (span) {
+			case TextSpan(children: final children?) when children.isNotEmpty:
+				final newLast = children.last.stripTrailingNewline;
+				if (identical(children.last, newLast)) {
+					return this;
+				}
+				final newChildren = children.toList(growable: false);
+				newChildren.last = newLast;
+				return span.copyWith(
+					children: Wrapper(newChildren)
+				);
+			case TextSpan(text: final text?) when text.isNotEmpty:
+				if (text.codeUnitAt(text.length - 1) != 0x0A) {
+					return span;
+				}
+				return span.copyWith(
+					text: Wrapper(text.substring(0, text.length - 1))
+				);
+			default:
+				return span;
+		}
+	}
+	bool? _startsWith(Pattern pattern) {
+		if (this case TextSpan(text: final text, children: final children)) {
+			if (text != null && text.isNotEmpty) {
+				return text.startsWith(pattern);
+			}
+			if (children != null) {
+				for (final child in children) {
+					final answer = child._startsWith(pattern);
+					if (answer != null) {
+						return answer;
+					}
+				}
+			}
+		}
+		return null;
+	}
+	bool startsWith(Pattern pattern) => _startsWith(pattern) ?? false;
+}
