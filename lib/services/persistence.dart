@@ -980,6 +980,7 @@ class Persistence extends ChangeNotifier {
 		final deadline = DateTime.now().subtract(olderThan);
 		final toPreserve = imageboards.expand((imageboard) => imageboard.persistence.savedPosts.values.map((v) => '${imageboard.key}/${v.post.board.toLowerCase()}/${v.post.threadId}')).toSet();
 		toPreserve.addAll(imageboards.expand((imageboard) => imageboard.persistence.browserState.threadWatches.keys.map((v) => '${imageboard.key}/${v.board.toLowerCase()}/${v.id}')));
+		toPreserve.addAll(tabs.map((t) => '${t.imageboardKey}/${t.thread?.board.toLowerCase()}/${t.thread?.id}'));
 		final toDelete = sharedThreadStateBox.mapEntries.where((entry) {
 			final ts = entry.value;
 			return ts.youIds.isEmpty // no replies

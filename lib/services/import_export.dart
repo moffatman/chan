@@ -60,6 +60,7 @@ Future<File> export({
 		final deadline = DateTime.now().subtract(const Duration(days: 5)); // reasonable
 		final toPreserve = ImageboardRegistry.instance.imageboards.expand((i) => i.persistence.savedPosts.values.map((v) => '${i.key}/${v.post.board}/${v.post.threadId}')).toSet();
 		toPreserve.addAll(ImageboardRegistry.instance.imageboards.expand((i) => i.persistence.browserState.threadWatches.keys.map((v) => '${i.key}/${v.board}/${v.id}')));
+		toPreserve.addAll(Persistence.tabs.map((t) => '${t.imageboardKey}/${t.thread?.board.toLowerCase()}/${t.thread?.id}'));
 		final box = temporaryThreadsBox = await Hive.openLazyBox<Thread>('_temporaryThreads');
 		for (final key in Persistence.sharedThreadStateBox.keys) {
 			final ts = Persistence.sharedThreadStateBox.get(key);
