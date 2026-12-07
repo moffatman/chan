@@ -134,8 +134,22 @@ class _PaginationGeometry {
   int pageForItem(int index, {bool? alignToEnd}) =>
       (index + leadingSlotsFor(alignToEnd ?? this.alignToEnd)) ~/ itemsPerPage;
 
-  double pageAt(double offset) => offset / pageExtent;
-  double offsetForPage(int page) => page * pageExtent;
+  double pageAt(double offset, {double maxOffset = double.infinity}) {
+    final lastPageOffset = (pageCount - 1) * pageExtent;
+    final previousPageOffset = lastPageOffset - pageExtent;
+    if (pageCount > 1 &&
+        maxOffset < lastPageOffset &&
+        maxOffset > previousPageOffset &&
+        offset > previousPageOffset) {
+      // The last page can have a shorter stride while padding changes.
+      return pageCount - 2 +
+          (offset - previousPageOffset) / (maxOffset - previousPageOffset);
+    }
+    return offset / pageExtent;
+  }
+
+  double offsetForPage(int page, {double maxOffset = double.infinity}) =>
+      math.min(clampPage(page) * pageExtent, maxOffset);
 
   double get scrollExtent => switch (pageCount) {
         0 => 0,
@@ -242,14 +256,14 @@ class _PaginatedPageScrollPhysics extends PageScrollPhysics {
       return parent?.createBallisticSimulation(position, velocity);
     }
     final tolerance = toleranceFor(position);
-    var page = pages.pageAt(position.pixels);
+    var page = pages.pageAt(position.pixels, maxOffset: position.maxScrollExtent);
     if (velocity < -tolerance.velocity) {
       page -= 0.5;
     } else if (velocity > tolerance.velocity) {
       page += 0.5;
     }
-    final target = pages.offsetForPage(page.round())
-        .clamp(position.minScrollExtent, position.maxScrollExtent);
+    final target =
+        pages.offsetForPage(page.round(), maxOffset: position.maxScrollExtent);
     if (target == position.pixels) return null;
     return ScrollSpringSimulation(spring, position.pixels, target, velocity,
         tolerance: tolerance);
@@ -278,7 +292,7 @@ class PaginatedReorderableListController extends ScrollController {
     }
     final pixels = position.pixels
         .clamp(position.minScrollExtent, position.maxScrollExtent);
-    final page = pages.pageAt(pixels);
+    final page = pages.pageAt(pixels, maxOffset: position.maxScrollExtent);
     final roundedPage = page.roundToDouble();
     return (page - roundedPage).abs() < 0.0000000001 ? roundedPage : page;
   }
@@ -299,12 +313,15 @@ class PaginatedReorderableListController extends ScrollController {
   }
 
   void jumpToPage(int page) {
-    final pages = _renderList?.pagination;
-    if (pages == null) {
+    final renderList = _renderList;
+    if (renderList == null ||
+        renderList.pagination == null ||
+        !position.hasContentDimensions) {
       _pendingPage = page;
       return;
     }
-    final target = pages.offsetForPage(page);
+    final target = renderList._layoutOffsetForPage(page)
+        .clamp(position.minScrollExtent, position.maxScrollExtent);
     if ((position.pixels - target).abs() <= precisionErrorTolerance) {
       return;
     }
@@ -313,13 +330,18 @@ class PaginatedReorderableListController extends ScrollController {
 
   Future<void> animateToPage(int page,
       {required Duration duration, required Curve curve}) {
-    final pages = _renderList?.pagination;
-    if (pages == null) {
+    final renderList = _renderList;
+    if (renderList == null ||
+        renderList.pagination == null ||
+        !position.hasContentDimensions) {
       _pendingPage = page;
       return Future<void>.value();
     }
-    final target = pages.offsetForPage(page);
-    if ((position.pixels - target).abs() <= precisionErrorTolerance) {
+    final target = renderList._layoutOffsetForPage(page)
+        .clamp(position.minScrollExtent, position.maxScrollExtent);
+    final current = position.pixels
+        .clamp(position.minScrollExtent, position.maxScrollExtent);
+    if ((current - target).abs() <= precisionErrorTolerance) {
       return Future<void>.value();
     }
     return animateTo(target, duration: duration, curve: curve);
@@ -866,6 +888,18 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
   _PaginationGeometry? get pagination => _layout?.pages;
   _PaginationGeometry get _pages => _layout!.pages;
   double get _viewportExtent => _pages.viewportExtent;
+
+  double _layoutOffsetForPage(int page) {
+    final target = _pages.offsetForPage(page,
+        maxOffset: math.max(0.0, _pages.scrollExtent - _layout!.visibleExtent));
+    if (_viewportTransition case final transition?
+        when _pages.clampPage(transition.page) == _pages.clampPage(page)) {
+      return transition.offset +
+          (target - transition.offset) * _viewportAnimationProgress;
+    }
+    return target;
+  }
+
   final Animation<double> _viewportAnimation;
   bool animateViewportChanges;
   VoidCallback onViewportChanged;
@@ -1523,6 +1557,10 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
     }
     final scrollOffset =
         padding?.constraints.scrollOffset ?? constraints.scrollOffset;
+    final previousMaxOffset = previousLayout == null
+        ? 0.0
+        : math.max(0.0,
+            previousLayout.pages.scrollExtent - previousLayout.visibleExtent);
     final closeAtEnd = previous != null && !_keepSelectedVisible && _usesSidebarSlots &&
         _alignPagesToEnd &&
         previous.itemCount == _itemCount + 1 &&
@@ -1531,7 +1569,10 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
         _previousSelectedIndex == _itemCount &&
         !viewportChanged &&
         previous.itemsPerPage == resolvedItemsPerPage &&
-        scrollOffset >= previous.offsetForPage(previous.pageCount - 1) - 1;
+        scrollOffset >=
+            previous.offsetForPage(previous.pageCount - 1,
+                    maxOffset: previousMaxOffset) -
+                1;
     if (!_keepSelectedVisible && animateViewportChanges &&
         !axisChanged &&
         constraints.axis == Axis.vertical &&
@@ -1542,7 +1583,8 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
       // Capture the currently displayed geometry, including an interrupted
       // transition, while the sliver still uses the previous page geometry.
       final oldPage =
-          _viewportTransition?.page ?? previous.pageAt(scrollOffset).round();
+          _viewportTransition?.page ??
+              previous.pageAt(scrollOffset, maxOffset: previousMaxOffset).round();
       final selectedIndex =
           restoreSelectedPage || keepSelectedPage ? _selectedIndex : null;
       final targetPage = selectedIndex != null
@@ -1570,11 +1612,8 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
           (_pageCount - 1) * _pageExtent + _interiorEqualExtent);
     }
     if (_viewportTransition case final transition?) {
-      final page = next.clampPage(transition.page);
-      final t = _viewportAnimationProgress;
-      final targetOffset = transition.offset +
-          (next.offsetForPage(page) - transition.offset) * t;
-      if (t == 1) {
+      final targetOffset = _layoutOffsetForPage(transition.page);
+      if (_viewportAnimationProgress == 1) {
         _viewportTransition = null;
       }
       final correction = targetOffset - scrollOffset;
@@ -1583,7 +1622,8 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
         return;
       }
     } else if (!_keepSelectedVisible && previous != null) {
-      final oldPage = previous.pageAt(scrollOffset).round();
+      final oldPage =
+          previous.pageAt(scrollOffset, maxOffset: previousMaxOffset).round();
       int? page;
       if (closeAtEnd) {
         page = _pageCount - 1;
@@ -1600,7 +1640,7 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
         page = next.clampPage(oldPage);
       }
       if (page != null) {
-        final correction = next.offsetForPage(page) - scrollOffset;
+        final correction = _layoutOffsetForPage(page) - scrollOffset;
         if (correction.abs() > precisionErrorTolerance) {
           geometry = SliverGeometry(scrollOffsetCorrection: correction);
           return;
@@ -1612,7 +1652,7 @@ class _RenderSelectedFirstList extends RenderSliverVariedExtentList {
       if (!_keepSelectedVisible && _isValidIndex(_selectedIndex)) {
         final selectedPage =
             _pageForIndex(_selectedIndex!, _alignPagesToEnd);
-        final selectedPageOffset = selectedPage * _pageExtent;
+        final selectedPageOffset = _layoutOffsetForPage(selectedPage);
         // SliverPadding subtracts its leading clearance from the child's
         // scroll offset. Page targets use the scrollable's original offset.
         final correction = selectedPageOffset - scrollOffset;
