@@ -519,7 +519,11 @@ class FoolFuukaArchive extends ImageboardSiteArchive {
 				return null;
 			}
 			final board = data.attributes['data-board']!;
-			final id = data.id.parseInt;
+			final id = data.id.tryParseInt;
+			if (id == null) {
+				// ghost post
+				return null;
+			}
 			final asLink = _decodeUrl(Uri.parse(data.querySelector('.post_controls a.parent')!.attributes['href']!))!;
 			Attachment? attachment;
 			final img = data.querySelector('img.post_image');
