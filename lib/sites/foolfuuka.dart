@@ -473,7 +473,7 @@ class FoolFuukaArchive extends ImageboardSiteArchive {
 		await checkBoards(query.boards, priority: priority, cancelToken: cancelToken);
 		final response = await client.getUri(
 			Uri.https(baseUrl, '/_/search/${{
-				'text': query.query,
+				if (query.query.isNotEmpty) 'text': query.query,
 				'page': page.toString(),
 				if (query.boards.isNotEmpty) 'boards': query.boards.join('.'),
 				if (query.mediaFilter != MediaFilter.none) 'filter': query.mediaFilter == MediaFilter.onlyWithMedia ? 'text' : 'image',
