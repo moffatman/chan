@@ -524,7 +524,7 @@ class SiteReddit extends ImageboardSite {
 							}
 							else {
 								yield PostLinkSpan(
-									href, name: node.text.nonEmptyOrNull,
+									href, name: unescape.convert(node.text).nonEmptyOrNull,
 									// Force no embed by giving junk data
 									embedData: node.attributes.containsKey('noembed') ? const EmbedData.empty() : null
 								);

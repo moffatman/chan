@@ -107,7 +107,7 @@ enum PostSpanFormat {
 		lainchan => 5,
 		fuuka => 1,
 		futaba => 1,
-		reddit => 10,
+		reddit => 11,
 		hackerNews => 1,
 		stub => 1,
 		lynxchan => 1,
