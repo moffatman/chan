@@ -1702,9 +1702,14 @@ class ThreadPageState extends State<ThreadPage> {
 			(persistentState.thread?.title ?? site.getThreadFromCatalogCache(widget.thread)?.title)?.nonEmptyOrNull
 			?? (persistentState.thread ?? site.getThreadFromCatalogCache(widget.thread))?.posts_.first.buildText().nonEmptyOrNull;
 		String title;
-		if (site.supportsMultipleBoards && !site.hasSharedIdSpace && !isDetailPaneForSameBoard) {
+		if (site.supportsMultipleBoards && !site.hasSharedIdSpace) {
 			if (titleText != null) {
-				title = '${site.formatBoardName(widget.thread.board)} - $titleText';
+				if (isDetailPaneForSameBoard || imageboard.persistence.maybeGetBoard(widget.thread.board)?.icon != null) {
+					title = titleText;
+				}
+				else {
+					title = '${site.formatBoardName(widget.thread.board)} - $titleText';
+				}
 			}
 			else {
 				title = '${site.formatBoardNameWithoutTrailingSlash(widget.thread.board)}/${widget.thread.id}';
@@ -1712,15 +1717,6 @@ class ThreadPageState extends State<ThreadPage> {
 		}
 		else {
 			title = titleText ?? 'Thread ${widget.thread.id}';
-		}
-		if (persistentState.thread?.isDeleted ?? false) {
-			title = '(Deleted) $title';
-		}
-		else if (persistentState.thread?.isArchived ?? false) {
-			title = '(Archived) $title';
-		}
-		else if (persistentState.thread?.isLocked ?? false) {
-			title = '(Locked) $title';
 		}
 		final watch = context.select<Persistence, ThreadWatch?>((_) => persistentState.threadWatch);
 		final reverseIndicatorPosition = Settings.showListPositionIndicatorsOnLeftSetting.watch(context);
@@ -1763,7 +1759,7 @@ class ThreadPageState extends State<ThreadPage> {
 							bar: AdaptiveBar(
 								title: GestureDetector(
 									onTap: () {
-										alert(context, 'Thread title', title, actions: {
+										alert(context, '${imageboard.site.formatBoardNameWithoutTrailingSlash(widget.thread.board)}/${widget.thread.id}', title, actions: {
 											if (_parentTab?.board?.toLowerCase() != widget.thread.board.toLowerCase())
 												'Open ${site.formatBoardName(widget.thread.board)}': () => context.read<ChanTabs>().goToPost(
 													imageboardKey: imageboard.key,
@@ -1792,6 +1788,18 @@ class ThreadPageState extends State<ThreadPage> {
 												if (bestEffortThread?.isNsfw ?? false) const Padding(
 													padding: EdgeInsets.only(right: 6),
 													child: NSFWLabel()
+												),
+												if (bestEffortThread?.isDeleted ?? false) const Padding(
+													padding: EdgeInsets.only(right: 6),
+													child: Icon(CupertinoIcons.trash, size: 16)
+												)
+												else if (bestEffortThread?.isArchived ?? false) const Padding(
+													padding: EdgeInsets.only(right: 6),
+													child: Icon(CupertinoIcons.archivebox, size: 16)
+												)
+												else if (bestEffortThread?.isLocked ?? false) const Padding(
+													padding: EdgeInsets.only(right: 6),
+													child: Icon(CupertinoIcons.lock, size: 16)
 												),
 												Flexible(
 													child: AutoSizeText(
