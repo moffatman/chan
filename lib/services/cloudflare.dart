@@ -384,6 +384,7 @@ class CloudflareInterceptor extends InterceptorBase {
 		required RequestPriority priority,
 		String gatewayName = _kDefaultGatewayName,
 		required ImageboardSiteArchive? site,
+		required StackTrace sourceStackTrace,
 		CancelToken? cancelToken
 	}) => _webViewLock.protect(() async {
 		if (cancelToken?.isCancelled ?? false) {
@@ -640,7 +641,6 @@ class CloudflareInterceptor extends InterceptorBase {
 				// Close the popup if still open
 				navigator.popUntil((r) => r.settings != settings);
 			});
-			final stackTrace = StackTrace.current;
 			callback_ = (snapshot) {
 				// The user might have popped it already
 				bool okToPop = false;
@@ -666,7 +666,7 @@ class CloudflareInterceptor extends InterceptorBase {
 										cookies: cookies,
 										html: await lastController?.getHtml(),
 										title: await lastController?.getTitle()
-									), stackTrace);
+									), sourceStackTrace);
 								}
 							)
 						]
@@ -723,6 +723,7 @@ class CloudflareInterceptor extends InterceptorBase {
 		required Uri cookieUrl,
 		required RequestPriority priority,
 		String gatewayName = _kDefaultGatewayName,
+		required StackTrace sourceStackTrace,
 		CancelToken? cancelToken
 	}) => runEphemerallyLocked(cookieUrl.topLevelHost, (wasLocked) async {
 		if (wasLocked) {
@@ -740,6 +741,7 @@ class CloudflareInterceptor extends InterceptorBase {
 			priority: priority,
 			gatewayName: gatewayName,
 			site: site,
+			sourceStackTrace: sourceStackTrace,
 			cancelToken: cancelToken
 		);
 	}, cancelToken: cancelToken);
@@ -777,6 +779,7 @@ class CloudflareInterceptor extends InterceptorBase {
 					body: requestData?.data
 				),
 				priority: options.priority,
+				sourceStackTrace: options.sourceStackTrace ?? StackTrace.current,
 				cancelToken: options.cancelToken,
 				gatewayName: redirectGateway?.name ?? _kDefaultGatewayName
 			);
@@ -824,6 +827,7 @@ class CloudflareInterceptor extends InterceptorBase {
 					),
 					priority: response.requestOptions.priority,
 					gatewayName: gateway.name,
+					sourceStackTrace: response.requestOptions.sourceStackTrace ?? StackTrace.current,
 					cancelToken: response.requestOptions.cancelToken
 				);
 				}
@@ -838,6 +842,7 @@ class CloudflareInterceptor extends InterceptorBase {
 						baseUrl: WebUri.uri(response.realUri.fillInFrom(response.requestOptions.uri))
 					),
 					priority: response.requestOptions.priority,
+					sourceStackTrace: response.requestOptions.sourceStackTrace ?? StackTrace.current,
 					cancelToken: response.requestOptions.cancelToken
 				);
 			}
@@ -883,6 +888,7 @@ class CloudflareInterceptor extends InterceptorBase {
 					baseUrl: WebUri.uri(err.response!.realUri.fillInFrom(err.requestOptions.uri))
 				),
 				priority: err.requestOptions.priority,
+				sourceStackTrace: err.requestOptions.sourceStackTrace ?? StackTrace.current,
 				cancelToken: err.requestOptions.cancelToken
 			);
 			final newResponse = data.response(err.requestOptions);
@@ -971,5 +977,6 @@ Future<T> useCloudflareClearedWebview<T>({
 	site: site,
 	skipHeadless: skipHeadless,
 	headlessTime: headlessTime ?? CloudflareInterceptor.kDefaultHeadlessTime,
+	sourceStackTrace: StackTrace.current,
 	cancelToken: cancelToken
 )).value;

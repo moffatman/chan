@@ -330,7 +330,7 @@ packages:
     description:
       path: dio
       ref: develop
-      resolved-ref: "86455e2a6c9980d86f6e2444abc7d9ef21f6c3ee"
+      resolved-ref: a6067c0d12e4ec8977824a4e0be42fda6b187c6f
       url: "https://github.com/moffatman/dio.git"
     source: git
     version: "4.0.6"
