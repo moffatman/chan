@@ -31,7 +31,7 @@ Future<void> reportPost({
 		}
 		switch (method) {
 			case WebReportMethod():
-				openBrowser(context, method.uri, fromShareOne: true);
+				openBrowser(context, method.uri, fromShareOne: true, useChanceIfPossible: false);
 			case ChoiceReportMethod():
 				ChoiceReportMethodChoice? choice;
 				final couldUseLoginSystem = site.loginSystem?.getSavedLoginFields() != null;
