@@ -590,6 +590,7 @@ abstract class _MultiMasterDetailPageState<S extends _MultiMasterDetailPage> ext
 						)
 					),
 					VerticalDivider(
+						thickness: 1,
 						width: 0,
 						color: ChanceTheme.primaryColorWithBrightness20Of(context)
 					),
@@ -613,6 +614,7 @@ abstract class _MultiMasterDetailPageState<S extends _MultiMasterDetailPage> ext
 						)
 					),
 					Divider(
+						thickness: 1,
 						height: 0,
 						color: ChanceTheme.primaryColorWithBrightness20Of(context)
 					),
