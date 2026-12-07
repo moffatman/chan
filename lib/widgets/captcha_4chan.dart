@@ -2159,85 +2159,87 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 		);
 		Widget? pinnedFooter;
 		if (resolved.onSubmit case final onSubmit?) {
-			pinnedFooter = Container(
+			pinnedFooter = Material(
 				color: ChanceTheme.barColorOf(context),
-				padding: const EdgeInsets.all(16),
-				child: Row(
-					children: [
-						TimedRebuilder(
-							interval: () => const Duration(seconds: 1),
-							function: () {
-								return max(0, tryAgainAt?.difference(DateTime.now()).inSeconds ?? 0);
-							},
-							builder: (context, seconds) {
-								return Stack(
-									alignment: Alignment.center,
-									children: [
-										AdaptiveIconButton(
-											onPressed: seconds > 0 ? null : _tryRequestChallenge,
-											minimumSize: Size.zero,
-											icon: const Icon(CupertinoIcons.refresh)
-										),
-										if (seconds > 0) Text(
-											'$seconds',
-											style: const TextStyle(
-												fontWeight: FontWeight.bold,
-												fontFeatures: [FontFeature.tabularFigures()]
-											)
-										)
-									]
-								);
-							}
-						),
-						const SizedBox(width: 16),
-						Expanded(
-							child: TimedRebuilder(
+				child: Padding(
+					padding: const EdgeInsets.all(16),
+					child: Row(
+						children: [
+							TimedRebuilder(
 								interval: () => const Duration(seconds: 1),
 								function: () {
-									return max(0, challenge?.expiresAt.difference(DateTime.now()).inMilliseconds ?? 0) / 1000;
+									return max(0, tryAgainAt?.difference(DateTime.now()).inSeconds ?? 0);
 								},
 								builder: (context, seconds) {
 									return Stack(
+										alignment: Alignment.center,
 										children: [
-											ClipRRect(
-												borderRadius: BorderRadius.circular(8),
-												child: LinearProgressIndicator(
-													value: _greyOutPickers ? null : switch (challenge) {
-														Captcha4ChanCustomChallenge challenge => 1 - (DateTime.now().difference(challenge.acquiredAt).inMilliseconds / challenge.lifetime.inMilliseconds).clamp(0, 1),
-														null => null
-													},
-													minHeight: 50,
-													valueColor: AlwaysStoppedAnimation(theme.primaryColor),
-													backgroundColor: theme.primaryColor.withValues(alpha: 0.3)
-												)
+											AdaptiveIconButton(
+												onPressed: seconds > 0 ? null : _tryRequestChallenge,
+												minimumSize: Size.zero,
+												icon: const Icon(CupertinoIcons.refresh)
 											),
-											CupertinoButton(
-												padding: EdgeInsets.zero,
-												onPressed: _greyOutPickers || seconds <= 0 ? null : onSubmit.value,
-												child: SizedBox(
-													height: 50,
-													child: Center(
-														child: Text(
-															seconds > 0 ? 'Submit' : 'Expired',
-															style: TextStyle(
-																fontSize: 20,
-																color: theme.backgroundColor
-															)
-														)
-													)
+											if (seconds > 0) Text(
+												'$seconds',
+												style: const TextStyle(
+													fontWeight: FontWeight.bold,
+													fontFeatures: [FontFeature.tabularFigures()]
 												)
 											)
 										]
 									);
 								}
+							),
+							const SizedBox(width: 16),
+							Expanded(
+								child: TimedRebuilder(
+									interval: () => const Duration(seconds: 1),
+									function: () {
+										return max(0, challenge?.expiresAt.difference(DateTime.now()).inMilliseconds ?? 0) / 1000;
+									},
+									builder: (context, seconds) {
+										return Stack(
+											children: [
+												ClipRRect(
+													borderRadius: BorderRadius.circular(8),
+													child: LinearProgressIndicator(
+														value: _greyOutPickers ? null : switch (challenge) {
+															Captcha4ChanCustomChallenge challenge => 1 - (DateTime.now().difference(challenge.acquiredAt).inMilliseconds / challenge.lifetime.inMilliseconds).clamp(0, 1),
+															null => null
+														},
+														minHeight: 50,
+														valueColor: AlwaysStoppedAnimation(theme.primaryColor),
+														backgroundColor: theme.primaryColor.withValues(alpha: 0.3)
+													)
+												),
+												CupertinoButton(
+													padding: EdgeInsets.zero,
+													onPressed: _greyOutPickers || seconds <= 0 ? null : onSubmit.value,
+													child: SizedBox(
+														height: 50,
+														child: Center(
+															child: Text(
+																seconds > 0 ? 'Submit' : 'Expired',
+																style: TextStyle(
+																	fontSize: 20,
+																	color: theme.backgroundColor
+																)
+															)
+														)
+													)
+												)
+											]
+										);
+									}
+								)
+							),
+							HiddenCancelButton(
+								cancelToken: cancelToken,
+								icon: const Icon(CupertinoIcons.xmark),
+								alignment: Alignment.centerRight
 							)
-						),
-						HiddenCancelButton(
-							cancelToken: cancelToken,
-							icon: const Icon(CupertinoIcons.xmark),
-							alignment: Alignment.centerRight
-						)
-					]
+						]
+					)
 				)
 			);
 		}
