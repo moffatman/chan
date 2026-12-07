@@ -25,6 +25,7 @@ import 'package:chan/widgets/scroll_tracker.dart';
 import 'package:chan/widgets/search_query_editor.dart';
 import 'package:chan/widgets/thread_row.dart';
 import 'package:chan/widgets/util.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -46,6 +47,7 @@ class SearchQueryPage extends StatefulWidget {
 }
 
 class _SearchQueryPageState extends State<SearchQueryPage> {
+	CancelToken? _cancelToken;
 	AsyncSnapshot<ImageboardArchiveSearchResultPage> result = const AsyncSnapshot.waiting();
 	int? page;
 	bool get loading => result.connectionState == ConnectionState.waiting;
@@ -59,21 +61,24 @@ class _SearchQueryPageState extends State<SearchQueryPage> {
 	Future<void> _runQuery() async {
 		final lastResult = result.data;
 		result = lastResult != null ? AsyncSnapshot.withData(ConnectionState.waiting, lastResult) : const AsyncSnapshot.waiting();
+		_cancelToken = CancelToken();
 		setState(() {});
 		try {
 			final site = ImageboardRegistry.instance.getImageboard(widget.query.imageboardKey)!.site;
 			final selectedArchive = site.enabledArchives.tryFirstWhere((a) => a.name == widget.query.archiveName);
 			final previousArchive = [site, ...site.enabledArchives].tryFirstWhere((a) => identical(a, lastResult?.archive));
 			final siteToUse = selectedArchive ?? previousArchive ?? site;
-			final newResult = await siteToUse.search(widget.query, page: page ?? 1, lastResult: lastResult, priority: RequestPriority.interactive);
+			final newResult = await siteToUse.search(widget.query, page: page ?? 1, lastResult: lastResult, priority: RequestPriority.interactive, cancelToken: _cancelToken);
 			result = AsyncSnapshot.withData(ConnectionState.done, newResult);
 			page = result.data?.page;
-			if (mounted) setState(() {});
 		}
 		catch (e, st) {
 			print(e);
 			print(st);
 			result = AsyncSnapshot.withError(ConnectionState.done, e, st);
+		}
+		finally {
+			_cancelToken = null;
 			if (mounted) setState(() {});
 		}
 	}
@@ -365,9 +370,19 @@ class _SearchQueryPageState extends State<SearchQueryPage> {
 		}
 		return Column(
 			children: [
-				const Expanded(
+				Expanded(
 					child: Center(
-						child: CircularProgressIndicator.adaptive()
+						child: Column(
+							mainAxisSize: MainAxisSize.min,
+							children: [
+								const CircularProgressIndicator.adaptive(),
+								HiddenCancelButton(
+									cancelToken: _cancelToken,
+									icon: const Text('Cancel'),
+									alignment: Alignment.topCenter
+								)
+							]
+						)
 					)
 				),
 				if (result.hasData) SafeArea(
@@ -503,6 +518,12 @@ class _SearchQueryPageState extends State<SearchQueryPage> {
 			),
 			body: _build(context, widget.selectedResult, widget.onResultSelected)
 		);
+	}
+
+	@override
+	void dispose() {
+		super.dispose();
+		_cancelToken?.cancel();
 	}
 }
 
