@@ -54,7 +54,6 @@ class _HNPollOption {
 }
 
 class _HNStory extends _HNObject {
-	final int descendants;
 	final String? text;
 	final String? title;
 	final Uri? url;
@@ -62,7 +61,6 @@ class _HNStory extends _HNObject {
 	final List<_HNPollOption> pollOptions;
 	const _HNStory({
 		required super.by,
-		required this.descendants,
 		required super.id,
 		required super.children,
 		required this.pollOptions,
@@ -216,14 +214,6 @@ class SiteHackerNews extends ImageboardSite {
 		sizeInBytes: null
 	);
 
-	static int _countDescendants(_HNObject o) {
-		int out = 1;
-		for (final child in o.children) {
-			out += _countDescendants(child);
-		}
-		return out;
-	}
-
 	Future<_HNObject?> _makeHNObjectAlgolia(Map d, {CancelToken? cancelToken}) async {
 		final children0 = await Future.wait(((d['children'] as List?)?.cast<Map>() ?? []).tryMap((o) => _makeHNObjectAlgolia(o, cancelToken: cancelToken)));
 		final children = children0.tryMap((a) => a).toList();
@@ -233,7 +223,6 @@ class SiteHackerNews extends ImageboardSite {
 			case 'poll':
 				return _HNStory(
 					by: d['author'] as String? ?? '',
-					descendants: children.fold<int>(0, (count, child) => count + _countDescendants(child)), 
 					id: d['id'] as int,
 					children: children,
 					pollOptions: (d['options'] as List?)?.cast<Map>().map((option) => _HNPollOption(
@@ -533,6 +522,7 @@ class SiteHackerNews extends ImageboardSite {
 
 	@override
 	Future<Thread> getThreadImpl(ThreadIdentifier thread, {ThreadVariant? variant, required RequestPriority priority, CancelToken? cancelToken}) async {
+		final upstreamFuture = _getThreadForCatalog(thread.id, priority: priority, cancelToken: cancelToken);
 		final item = await _getAlgolia(thread.id, priority: priority, cancelToken: cancelToken);
 		if (item is! _HNStory) {
 			throw Exception('HN item ${thread.id} is not a thread');
@@ -540,7 +530,9 @@ class SiteHackerNews extends ImageboardSite {
 		final posts = _getMoreThread(item);
 		return Thread(
 			posts_: posts,
-			replyCount: item.descendants,
+			// Use HN replyCount to match catalog
+			// This may be an overstatement (includes deleted nodes) but need consistency to avoid phantom unseen posts in counters
+			replyCount: (await upstreamFuture)?.replyCount ?? posts.length - 1,
 			imageCount: 0,
 			id: item.id,
 			board: '',
