@@ -19,7 +19,6 @@ import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/imageboard_icon.dart';
-import 'package:chan/widgets/scroll_tracker.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -399,21 +398,12 @@ final behaviorSettings = [
 			FieldMappers.invert
 		)
 	),
-	SegmentedSettingWidget(
+	const SegmentedSettingWidget(
 		description: 'Hide bars when scrolling down',
 		icon: CupertinoIcons.arrow_up_down,
-		setting: HookedSetting(
-			setting: const CombinedSetting(
-				Settings.hideBarsWhenScrollingDownSetting,
-				Settings.tabMenuHidesWhenScrollingDownSetting
-			),
-			beforeChange: (context, oldValue, newValue) async {
-				if (!oldValue.$1 && newValue.$1) {
-					// Don't immediately hide bars
-					ScrollTracker.instance.slowScrollDirection.value = VerticalDirection.up;
-				}
-				return true;
-			}
+		setting: CombinedSetting(
+			Settings.hideBarsWhenScrollingDownSetting,
+			Settings.tabMenuHidesWhenScrollingDownSetting
 		),
 		children: {
 			(false, false): (null, 'None'),

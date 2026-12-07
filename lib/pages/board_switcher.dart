@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:chan/main.dart';
 import 'package:chan/models/board.dart';
 import 'package:chan/pages/picker.dart';
 import 'package:chan/services/apple.dart';
@@ -14,7 +15,6 @@ import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/context_menu.dart';
 import 'package:chan/widgets/imageboard_icon.dart';
 import 'package:chan/widgets/imageboard_scope.dart';
-import 'package:chan/widgets/scroll_tracker.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -129,6 +129,7 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 	bool _showSelectedItem = isOnMac;
 	late TextEditingController _textEditingController;
 	late StreamSubscription<BoxEvent> _boardsBoxSubscription;
+	ChanTabs? _tabs;
 	final Map<ImageboardScoped<ImageboardBoard?>, BuildContext> _contexts = {};
 
 	static const _kRowHeight = 64.0;
@@ -250,10 +251,15 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 	@override
 	void didChangeDependencies() {
 		super.didChangeDependencies();
+		final tabs = context.watch<ChanTabs?>();
+		if (_tabs != tabs) {
+			_tabs?.showTabPopup(this);
+			_tabs = tabs;
+		}
 		if (TickerMode.valuesOf(context).enabled) {
-			ScrollTracker.instance.hideTabPopup(this);
+			_tabs?.hideTabPopup(this);
 		} else {
-			ScrollTracker.instance.showTabPopup(this);
+			_tabs?.showTabPopup(this);
 		}
 	}
 
@@ -1496,6 +1502,6 @@ class _BoardSwitcherPageState extends State<BoardSwitcherPage> {
 		_textEditingController.dispose();
 		ImageboardRegistry.instance.removeListener(_onImageboardRegistryUpdate);
 		_boardsBoxSubscription.cancel();
-		ScrollTracker.instance.showTabPopup(this);
+		_tabs?.showTabPopup(this);
 	}
 }

@@ -132,7 +132,7 @@ class WeakNavigatorState extends State<WeakNavigator> with TickerProviderStateMi
   }
 
   Future<T?> push<T extends Object?>(Widget child) {
-    ScrollTracker.instance.weakNavigatorDidPush();
+    context.read<ScrollTracker?>()?.navigatorDidChange(weak: true);
     lightHapticFeedback();
     final forwardController = AnimationController(
       vsync: this,
@@ -177,7 +177,7 @@ class WeakNavigatorState extends State<WeakNavigator> with TickerProviderStateMi
   }
 
   void pop<T extends Object?>([T? result]) async {
-    ScrollTracker.instance.weakNavigatorDidPop();
+    context.read<ScrollTracker?>()?.navigatorDidChange(weak: true);
     lightHapticFeedback();
     final entry = stack.removeLast();
     if (stack.isNotEmpty) {
@@ -196,7 +196,7 @@ class WeakNavigatorState extends State<WeakNavigator> with TickerProviderStateMi
   }
 
   Future<void> popAllExceptFirst({bool animated = false}) async {
-    ScrollTracker.instance.weakNavigatorDidPop();
+    context.read<ScrollTracker?>()?.navigatorDidChange(weak: true);
     lightHapticFeedback();
     await Future.wait([
       rootCoverAnimationController.reverse(),

@@ -2264,28 +2264,6 @@ extension Inverted on Brightness {
 	};
 }
 
-class NotificationListener2<T1 extends Notification, T2 extends Notification> extends StatelessWidget {
-	final Widget child;
-	final NotificationListenerCallback<Notification> onNotification;
-
-	const NotificationListener2({
-		required this.child,
-		required this.onNotification,
-		super.key
-	});
-
-	@override
-	Widget build(BuildContext context) {
-		return NotificationListener<T1>(
-			onNotification: onNotification,
-			child: NotificationListener<T2>(
-				onNotification: onNotification,
-				child: child
-			)
-		);
-	}
-}
-
 class ChanceDivider extends StatelessWidget {
 	final double height;
 

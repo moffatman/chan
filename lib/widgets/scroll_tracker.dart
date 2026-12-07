@@ -6,57 +6,65 @@ import 'package:chan/widgets/util.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+import 'package:provider/provider.dart';
 
 class ScrollTracker {
-	final isScrolling = ValueNotifier<bool>(false);
-	final slowScrollDirection = ValueNotifier<VerticalDirection?>(null);
-	final _tabPopupHideRequests = Set<Object>.identity();
-	final _tabPopupHidden = ValueNotifier(false);
-	ValueListenable<bool> get tabPopupHidden => _tabPopupHidden;
+	final ScrollTracker? _parent;
+	final _children = <ScrollTracker>{};
+	bool _isScrollingLocally = false;
+	final _isScrolling = ValueNotifier(false);
+	ValueListenable<bool> get isScrolling => _isScrolling;
+	final _slowScrollDirection = ValueNotifier<VerticalDirection?>(null);
+	ValueListenable<VerticalDirection?> get slowScrollDirection => _slowScrollDirection;
 
-	void hideTabPopup(Object sentinel) {
-		if (_tabPopupHideRequests.add(sentinel) && _tabPopupHideRequests.length == 1) {
-			_updateTabPopupVisibility();
-		}
-	}
-
-	void showTabPopup(Object sentinel) {
-		if (_tabPopupHideRequests.remove(sentinel) && _tabPopupHideRequests.isEmpty) {
-			_updateTabPopupVisibility();
-		}
-	}
-
-	void _updateTabPopupVisibility() {
-		// Pickers can request or release a hide while widgets are being built.
-		if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
-			SchedulerBinding.instance.addPostFrameCallback((_) {
-				_tabPopupHidden.value = _tabPopupHideRequests.isNotEmpty;
-			});
-		} else {
-			_tabPopupHidden.value = _tabPopupHideRequests.isNotEmpty;
-		}
-	}
-
-	VerticalDirection _lastNonNullDirection = VerticalDirection.up;
-	VerticalDirection get lastNonNullDirection {
-		return slowScrollDirection.value ?? _lastNonNullDirection;
-	}
+	VerticalDirection get lastNonNullDirection => slowScrollDirection.value ?? VerticalDirection.up;
 	double _accumulatedScrollDelta = 0;
 	bool _thisScrollHasDragDetails = false;
 	final _someNavigatorNavigated = EasyListenable();
 	ChangeNotifier get someNavigatorNavigated => _someNavigatorNavigated;
 
-	ScrollTracker._() {
-		slowScrollDirection.addListener(_onSlowScrollDirectionChange);
+	ScrollTracker({ScrollTracker? parent}) : _parent = parent {
+		_parent?._attach(this);
 	}
 
-	void _onSlowScrollDirectionChange() {
-		_lastNonNullDirection = slowScrollDirection.value ?? _lastNonNullDirection;
+	void _attach(ScrollTracker child) {
+		_children.add(child);
+		_updateIsScrolling();
 	}
 
-	static ScrollTracker? _instance;
-	static ScrollTracker get instance {
-		return _instance ??= ScrollTracker._();
+	void _detach(ScrollTracker child) {
+		_children.remove(child);
+		_updateIsScrolling();
+	}
+
+	void reportDirection(VerticalDirection direction) {
+		_slowScrollDirection.value = direction;
+		_parent?.reportDirection(direction);
+	}
+
+	void setSubtreeDirection(VerticalDirection direction) {
+		for (final child in _children) {
+			child.setSubtreeDirection(direction);
+		}
+		_slowScrollDirection.value = direction;
+	}
+
+	void _setScrolling(bool scrolling) {
+		_isScrollingLocally = scrolling;
+		_updateIsScrolling();
+	}
+
+	void _updateIsScrolling() {
+		final isScrolling = _isScrollingLocally || _children.any((child) => child.isScrolling.value);
+		if (_isScrolling.value != isScrolling) {
+			_isScrolling.value = isScrolling;
+			_parent?._updateIsScrolling();
+		}
+	}
+
+	bool _directionWouldChange(VerticalDirection direction) {
+		return slowScrollDirection.value != direction ||
+			(_parent?._directionWouldChange(direction) ?? false);
 	}
 
 	static bool _isMeaningfullyScrollable(ScrollMetrics metrics) {
@@ -64,34 +72,34 @@ class ScrollTracker {
 		return (metrics.extentTotal - 350) > displaySize.height;
 	}
 
-	bool onNotification(Notification notification) {
+	void _onNotification(ViewportNotificationMixin notification) {
 		if (notification is ScrollNotification) {
 			if (notification.metrics.axis != Axis.vertical) {
-				return false;
+				return;
 			}
 			if (notification.context case final context?) {
 				final primaryMetrics = PrimaryScrollController.maybeOf(context)?.tryPosition;
 				if (primaryMetrics?.viewportDimension != notification.metrics.viewportDimension
 						|| primaryMetrics?.pixels != notification.metrics.pixels) {
 					// Not a real scroll of primary scrollable
-					return false;
+					return;
 				}
 				if (!TickerMode.valuesOf(context).enabled) {
 					// Background tab or something
-					return false;
+					return;
 				}
 			}
 			final isMeaningfullyScrollable = _isMeaningfullyScrollable(notification.metrics);
 			if (notification is ScrollStartNotification) {
-				isScrolling.value = true;
+				_setScrolling(true);
 				_thisScrollHasDragDetails = false;
 			}
 			else if (notification is ScrollEndNotification) {
-				isScrolling.value = false;
+				_setScrolling(false);
 				if (notification.metrics.extentBefore < 5) {
 					// At the top of the scroll view. We may not be showing due to automated scroll.
 					// But it's still appropriate to show stuff now.
-					slowScrollDirection.value = VerticalDirection.up;
+					reportDirection(VerticalDirection.up);
 				}
 			}
 			else if (notification is ScrollUpdateNotification) {
@@ -106,21 +114,21 @@ class ScrollTracker {
 							_accumulatedScrollDelta += delta;
 						}
 						_accumulatedScrollDelta = _accumulatedScrollDelta.clamp(-51, 51);
-						if (_accumulatedScrollDelta > 50 && slowScrollDirection.value != VerticalDirection.down) {
+						if (_accumulatedScrollDelta > 50 && _directionWouldChange(VerticalDirection.down)) {
 							_accumulatedScrollDelta = 0;
-							slowScrollDirection.value = VerticalDirection.down;
+							reportDirection(VerticalDirection.down);
 						}
-						else if (_accumulatedScrollDelta < -50 && slowScrollDirection.value != VerticalDirection.up) {
+						else if (_accumulatedScrollDelta < -50 && _directionWouldChange(VerticalDirection.up)) {
 							_accumulatedScrollDelta = 0;
-							slowScrollDirection.value = VerticalDirection.up;
+							reportDirection(VerticalDirection.up);
 						}
 					}
-					else if (delta > 0 && isOverscrollBottom && slowScrollDirection.value != VerticalDirection.up) {
+					else if (delta > 0 && _directionWouldChange(VerticalDirection.up)) {
 						// Reveal only once scrolling past the bottom. The forked viewport
 						// preserves the bottom-relative offset as the bars resize it.
 						// Keep some hysteresis before another downward scroll hides them.
 						_accumulatedScrollDelta = -31;
-						slowScrollDirection.value = VerticalDirection.up;
+						reportDirection(VerticalDirection.up);
 					}
 				}
 			}
@@ -130,45 +138,75 @@ class ScrollTracker {
 			if (primaryMetrics?.viewportDimension != notification.metrics.viewportDimension
 					|| primaryMetrics?.pixels != notification.metrics.pixels) {
 				// Not a real scroll of primary scrollable
-				return false;
+				return;
 			}
 			if (!TickerMode.valuesOf(notification.context).enabled) {
 				// Background tab or something
-				return false;
+				return;
 			}
 			final isMeaningfullyScrollable = _isMeaningfullyScrollable(notification.metrics);
 			if (!isMeaningfullyScrollable) {
 				// Scrollable size has shrunk, show the bars
-				slowScrollDirection.value = VerticalDirection.up;
+				reportDirection(VerticalDirection.up);
 			}
 		}
-		return false;
 	}
 
-	void navigatorDidPush() {
+	void navigatorDidChange({required bool weak}) {
+		if (!weak) {
+			_notifyNavigation();
+			reportDirection(VerticalDirection.up);
+		}
+		_setScrolling(false);
+	}
+
+	void _notifyNavigation() {
 		_someNavigatorNavigated.didUpdate();
-		slowScrollDirection.value = VerticalDirection.up;
-		isScrolling.value = false;
+		_parent?._notifyNavigation();
 	}
 
-	void navigatorDidPop() {
-		_someNavigatorNavigated.didUpdate();
-		slowScrollDirection.value = VerticalDirection.up;
-		isScrolling.value = false;
-	}
-
-	void weakNavigatorDidPush() {
-		isScrolling.value = false;
-	}
-
-	void weakNavigatorDidPop() {
-		isScrolling.value = false;
+	void reset() {
+		_setScrolling(false);
+		_thisScrollHasDragDetails = false;
+		_accumulatedScrollDelta = 0;
+		_slowScrollDirection.value = VerticalDirection.up;
 	}
 
 	void dispose() {
-		isScrolling.dispose();
-		slowScrollDirection.dispose();
-		_tabPopupHidden.dispose();
+		_parent?._detach(this);
+		_isScrolling.dispose();
+		_slowScrollDirection.dispose();
+		_someNavigatorNavigated.dispose();
+	}
+}
+
+class ScrollTrackerScope extends StatelessWidget {
+	final ScrollTracker tracker;
+	final Widget child;
+
+	const ScrollTrackerScope({required this.tracker, required this.child, super.key});
+
+	@override
+	Widget build(BuildContext context) {
+		return Provider<ScrollTracker>.value(
+			value: tracker,
+			child: NotificationListener<ViewportNotificationMixin>(
+				onNotification: (notification) {
+					final source = switch (notification) {
+						ScrollNotification(:final context) => context,
+						ScrollMetricsNotification(:final context) => context,
+						_ => null
+					};
+					// Only the innermost scope handles the notification. Its tracker
+					// forwards the resulting state to the app-wide tracker.
+					if (source?.read<ScrollTracker?>() == tracker) {
+						tracker._onNotification(notification);
+					}
+					return false;
+				},
+				child: child
+			)
+		);
 	}
 }
 
@@ -187,11 +225,12 @@ class AncestorScrollBuilder extends StatefulWidget {
 }
 
 class _AncestorScrollBuilderState extends State<AncestorScrollBuilder> {
-	late VerticalDirection direction;
+	ScrollTracker? _tracker;
+	VerticalDirection direction = VerticalDirection.up;
 
 	void _onSlowScrollDirectionChange() async {
 		final lastDirection = direction;
-		direction = ScrollTracker.instance.slowScrollDirection.value ?? direction;
+		direction = _tracker!.lastNonNullDirection;
 		if (direction == lastDirection) {
 			return;
 		}
@@ -202,21 +241,21 @@ class _AncestorScrollBuilderState extends State<AncestorScrollBuilder> {
 	}
 
 	@override
-	void initState() {
-		super.initState();
-		direction = ScrollTracker.instance.lastNonNullDirection;
-		ScrollTracker.instance.slowScrollDirection.addListener(_onSlowScrollDirectionChange);
-	}
-
-	@override
 	Widget build(BuildContext context) {
+		final tracker = context.watch<ScrollTracker?>();
+		if (_tracker != tracker) {
+			_tracker?.slowScrollDirection.removeListener(_onSlowScrollDirectionChange);
+			_tracker = tracker;
+			direction = tracker?.lastNonNullDirection ?? VerticalDirection.up;
+			tracker?.slowScrollDirection.addListener(_onSlowScrollDirectionChange);
+		}
 		return widget.builder(context, direction, widget.child);
 	}
 
 	@override
 	void dispose() {
 		super.dispose();
-		ScrollTracker.instance.slowScrollDirection.removeListener(_onSlowScrollDirectionChange);
+		_tracker?.slowScrollDirection.removeListener(_onSlowScrollDirectionChange);
 	}
 }
 
@@ -243,22 +282,12 @@ class ScrollTrackerNavigatorObserver extends NavigatorObserver {
 		if (!_hapticsSuppressed && previousRoute != null && route.settings.name != PrimaryScrollControllerInjectingNavigatorState.kInitialAboveRoot && route is! HapticRouteMixin) {
 			lightHapticFeedback();
 		}
-		if (_isWeakIsh(route)) {
-			ScrollTracker.instance.weakNavigatorDidPush();
-		}
-		else {
-			ScrollTracker.instance.navigatorDidPush();
-		}
+		navigator!.context.read<ScrollTracker?>()?.navigatorDidChange(weak: _isWeakIsh(route));
 	}
 
 	@override
 	void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
 		if (!_hapticsSuppressed) lightHapticFeedback();
-		if (_isWeakIsh(route)) {
-			ScrollTracker.instance.weakNavigatorDidPop();
-		}
-		else {
-			ScrollTracker.instance.navigatorDidPop();
-		}
+		navigator!.context.read<ScrollTracker?>()?.navigatorDidChange(weak: _isWeakIsh(route));
 	}
 }

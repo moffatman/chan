@@ -705,6 +705,9 @@ final tabListTapRegionGroup = Object();
 
 class ChanTabs extends ChangeNotifier {
 	final _ChanHomePageState _homePageState;
+	final _scrollTracker = ScrollTracker();
+	final _tabPopupHideRequests = Set<Object>.identity();
+	final _tabPopupHidden = ValueNotifier(false);
 	final _initializer = TaskStack();
 	bool get initialized => _initializer.isCompleted;
 	final activeBrowserTab = ValueNotifier<int>(Persistence.currentTabIndex);
@@ -734,6 +737,7 @@ class ChanTabs extends ChangeNotifier {
 	({DateTime time, String link})? _lastLink;
 	late (String?, String) _lastHomeBoard;
 	late bool _lastUsePaginatedTabBar;
+	late bool _lastHideBarsWhenScrollingDown;
 	static const _tabListPaginationDelegate = PaginatedReorderableListDelegateWithMaxMainAxisExtent(
 		maxMainAxisExtent: 120
 	);
@@ -743,7 +747,7 @@ class ChanTabs extends ChangeNotifier {
 
 	ChanTabs._(this._homePageState) {
 		Persistence.globalTabMutator.addListener(_onGlobalTabMutatorUpdate);
-		ScrollTracker.instance.someNavigatorNavigated.addListener(_onSomeNavigatorNavigated);
+		_scrollTracker.someNavigatorNavigated.addListener(_onSomeNavigatorNavigated);
 		ImageboardRegistry.instance.addListener(_onImageboardRegistryUpdate);
 		// Set up notification subscriptions
 		_onImageboardRegistryUpdate();
@@ -753,6 +757,7 @@ class ChanTabs extends ChangeNotifier {
 		}
 		_lastHomeBoard = (Settings.instance.homeImageboardKey, Settings.instance.homeBoardName);
 		_lastUsePaginatedTabBar = Settings.instance.usePaginatedTabBar;
+		_lastHideBarsWhenScrollingDown = Settings.instance.hideBarsWhenScrollingDown;
 		Settings.instance.addListener(_onSettingsUpdate);
 		_settingsSubscription = SelectListenable(Settings.instance, (s) => (
 			s.alwaysUseWideDrawerGesture,
@@ -794,6 +799,14 @@ class ChanTabs extends ChangeNotifier {
 	}
 
 	void _onSettingsUpdate() async {
+		final hideBarsWhenScrollingDown = Settings.instance.hideBarsWhenScrollingDown;
+		if (hideBarsWhenScrollingDown != _lastHideBarsWhenScrollingDown) {
+			_lastHideBarsWhenScrollingDown = hideBarsWhenScrollingDown;
+			if (hideBarsWhenScrollingDown) {
+				// Keep the bars visible until the next scroll.
+				_scrollTracker.setSubtreeDirection(VerticalDirection.up);
+			}
+		}
 		final usePaginatedTabBar = Settings.instance.usePaginatedTabBar;
 		if (usePaginatedTabBar != _lastUsePaginatedTabBar) {
 			_lastUsePaginatedTabBar = usePaginatedTabBar;
@@ -851,6 +864,31 @@ class ChanTabs extends ChangeNotifier {
 		// Recalculate shouldEnableWideDrawerGesture
 		if (Settings.instance.androidDrawer) {
 			Future.microtask(notifyListeners);
+		}
+	}
+
+	void hideTabPopup(Object sentinel) {
+		if (_tabPopupHideRequests.add(sentinel) && _tabPopupHideRequests.length == 1) {
+			_updateTabPopupVisibility();
+		}
+	}
+
+	void showTabPopup(Object sentinel) {
+		if (_tabPopupHideRequests.remove(sentinel) && _tabPopupHideRequests.isEmpty) {
+			_updateTabPopupVisibility();
+		}
+	}
+
+	void _updateTabPopupVisibility() {
+		// Pickers can request or release a hide while widgets are being built.
+		if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+			SchedulerBinding.instance.addPostFrameCallback((_) {
+				if (_homePageState.mounted) {
+					_tabPopupHidden.value = _tabPopupHideRequests.isNotEmpty;
+				}
+			});
+		} else if (_homePageState.mounted) {
+			_tabPopupHidden.value = _tabPopupHideRequests.isNotEmpty;
 		}
 	}
 
@@ -955,7 +993,8 @@ class ChanTabs extends ChangeNotifier {
 		_paginatedTabListController.dispose();
 		_legacyTabListController.dispose();
 		Persistence.globalTabMutator.removeListener(_onGlobalTabMutatorUpdate);
-		ScrollTracker.instance.someNavigatorNavigated.removeListener(_onSomeNavigatorNavigated);
+		_scrollTracker.dispose();
+		_tabPopupHidden.dispose();
 		for (final tab in Persistence.tabs) {
 			tab.removeListener(_onTabUpdate);
 		}
@@ -1808,7 +1847,7 @@ class _ChanHomePageState extends State<ChanHomePage> {
 	late final ValueNotifier<bool> _showTabPopup;
 	late final _visibleTabPopup = Combining2ValueListenable(
 		child1: _showTabPopup,
-		child2: ScrollTracker.instance.tabPopupHidden,
+		child2: _tabs._tabPopupHidden,
 		combine: (show, hidden) => show &&
 			!(hidden && Settings.instance.tabMenuHidesWhenScrollingDown)
 	);
@@ -1842,12 +1881,15 @@ class _ChanHomePageState extends State<ChanHomePage> {
 			return;
 		}
 		await SchedulerBinding.instance.endOfFrame;
+		if (!mounted) {
+			return;
+		}
 		_setAdditionalSafeAreaInsets();
-		if (ScrollTracker.instance.slowScrollDirection.value == VerticalDirection.down && _showTabPopup.value) {
+		if (_tabs._scrollTracker.slowScrollDirection.value == VerticalDirection.down && _showTabPopup.value) {
 			Persistence.settings.didHideTabPopupAutomatically = true;
 			_showTabPopup.value = false;
 		}
-		else if (ScrollTracker.instance.slowScrollDirection.value == VerticalDirection.up && Persistence.settings.didHideTabPopupAutomatically) {
+		else if (_tabs._scrollTracker.slowScrollDirection.value == VerticalDirection.up && Persistence.settings.didHideTabPopupAutomatically) {
 			Persistence.settings.didHideTabPopupAutomatically = false;
 			_showTabPopup.value = true;
 		}
@@ -1868,7 +1910,7 @@ class _ChanHomePageState extends State<ChanHomePage> {
 	void _onShouldShowTabPopup(bool newShowTabPopup) {
 		if (newShowTabPopup && !_showTabPopup.value) {
 			// Force show nav bars
-			ScrollTracker.instance.slowScrollDirection.value = VerticalDirection.up;
+			_tabs._scrollTracker.reportDirection(VerticalDirection.up);
 		}
 		_showTabPopup.value = newShowTabPopup;
 	}
@@ -1899,7 +1941,7 @@ class _ChanHomePageState extends State<ChanHomePage> {
 			Future.microtask(() => _tabs._animateTabList(duration: Duration.zero));
 		}
 		_setAdditionalSafeAreaInsets();
-		ScrollTracker.instance.slowScrollDirection.addListener(_onSlowScrollDirectionChange);
+		_tabs._scrollTracker.slowScrollDirection.addListener(_onSlowScrollDirectionChange);
 		if (Persistence.settings.launchCount > 5 && !Persistence.settings.promptedAboutCrashlytics && !_promptedAboutCrashlytics) {
 			_promptedAboutCrashlytics = true;
 			Future.delayed(const Duration(milliseconds: 300), () async {
@@ -2622,8 +2664,8 @@ class _ChanHomePageState extends State<ChanHomePage> {
 		final sidebarIconPadding = EdgeInsets.only(left: sidebarPadding.left, right: sidebarPadding.right);
 		final sidebarIconOffset = (sidebarPadding.left - sidebarPadding.right) / 2;
 		final wideScreen = isScreenWide(context);
-		Widget child = (androidDrawer || wideScreen) ? NotificationListener2<ScrollNotification, ScrollMetricsNotification>(
-			onNotification: ScrollTracker.instance.onNotification,
+		Widget child = (androidDrawer || wideScreen) ? ScrollTrackerScope(
+			tracker: _tabs._scrollTracker,
 			child: Actions(
 				actions: {
 					ExtendSelectionToLineBreakIntent: CallbackAction<ExtendSelectionToLineBreakIntent>(
@@ -2860,8 +2902,8 @@ class _ChanHomePageState extends State<ChanHomePage> {
 					)
 				)
 			)
-		) : NotificationListener2<ScrollNotification, ScrollMetricsNotification>(
-			onNotification: ScrollTracker.instance.onNotification,
+		) : ScrollTrackerScope(
+			tracker: _tabs._scrollTracker,
 			child: Actions(
 				actions: {
 					ExtendSelectionToLineBreakIntent: CallbackAction<ExtendSelectionToLineBreakIntent>(
@@ -3133,7 +3175,7 @@ class _ChanHomePageState extends State<ChanHomePage> {
 		// The whole NavigationNotification system seems a bit broken right now.
 		// I think multiple parallel Navigators are overwriting each other
 		// Just override it here
-		child = NotificationListener(
+		child = NotificationListener<NavigationNotification>(
 			onNotification: (notification) {
 				const NavigationNotification nextNotification = NavigationNotification(
 					canHandlePop: true
@@ -3150,9 +3192,9 @@ class _ChanHomePageState extends State<ChanHomePage> {
 	void dispose() {
 		super.dispose();
 		_tabs.removeListener(_tabsListener);
-		_tabs.dispose();
 		_visibleTabPopup.removeListener(_setAdditionalSafeAreaInsets);
-		ScrollTracker.instance.slowScrollDirection.removeListener(_onSlowScrollDirectionChange);
+		_tabs._scrollTracker.slowScrollDirection.removeListener(_onSlowScrollDirectionChange);
+		_tabs.dispose();
 	}
 }
 
@@ -3249,7 +3291,7 @@ class ChanceCupertinoTabBar extends CupertinoTabBar {
 				}
 			},
 			child: Settings.hideBarsWhenScrollingDownSetting.watch(context) ? ValueListenableBuilder(
-				valueListenable: ScrollTracker.instance.tabPopupHidden,
+				valueListenable: context.watchIdentity<ChanTabs>()._tabPopupHidden,
 				builder: (context, hidden, child) => AncestorScrollBuilder(
 					builder: (context, direction, _) {
 						final show = !hidden && direction == VerticalDirection.up;

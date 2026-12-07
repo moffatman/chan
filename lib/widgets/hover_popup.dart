@@ -80,11 +80,11 @@ class _HoverPopupState<T> extends State<HoverPopup<T>> {
 	PointerEvent? _wouldStart;
 	Timer? _startTimer;
 	DateTime? _startTime;
+	ScrollTracker? _scrollTracker;
 
 	@override
 	void initState() {
 		super.initState();
-		ScrollTracker.instance.isScrolling.addListener(_onIsScrollingChange);
 		recognizer = LongPressGestureRecognizer(
 			debugOwner: this,
 			duration: kLongPressTimeout ~/ 2,
@@ -98,10 +98,11 @@ class _HoverPopupState<T> extends State<HoverPopup<T>> {
 	}
 
 	void _onIsScrollingChange() {
-		if (!ScrollTracker.instance.isScrolling.value && _wouldStart != null) {
+		final isScrolling = _scrollTracker?.isScrolling.value ?? false;
+		if (!isScrolling && _wouldStart != null) {
 			_maybeStart(_wouldStart!);
 		}
-		else if (ScrollTracker.instance.isScrolling.value) {
+		else if (isScrolling) {
 			_maybeStop();
 		}
 	}
@@ -185,7 +186,7 @@ class _HoverPopupState<T> extends State<HoverPopup<T>> {
 			_wouldStart = event;
 			return;
 		}
-		if (ScrollTracker.instance.isScrolling.value) {
+		if (_scrollTracker?.isScrolling.value ?? false) {
 			_wouldStart = event;
 			return;
 		}
@@ -287,6 +288,17 @@ class _HoverPopupState<T> extends State<HoverPopup<T>> {
 	}
 
 	@override
+	void didChangeDependencies() {
+		super.didChangeDependencies();
+		final tracker = context.watch<ScrollTracker?>();
+		if (_scrollTracker != tracker) {
+			_scrollTracker?.isScrolling.removeListener(_onIsScrollingChange);
+			_scrollTracker = tracker;
+			tracker?.isScrolling.addListener(_onIsScrollingChange);
+		}
+	}
+
+	@override
 	Widget build(BuildContext context) {
 		return Listener(
 			onPointerDown: (e) {
@@ -313,7 +325,7 @@ class _HoverPopupState<T> extends State<HoverPopup<T>> {
 	void dispose() {
 		super.dispose();
 		_maybeStop();
-		ScrollTracker.instance.isScrolling.removeListener(_onIsScrollingChange);
+		_scrollTracker?.isScrolling.removeListener(_onIsScrollingChange);
 	}
 }
 
