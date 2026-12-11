@@ -205,7 +205,7 @@ abstract class Filter {
 class FilterCache<T extends Filter> implements Filter {
 	T wrappedFilter;
 	FilterCache(this.wrappedFilter);
-	// Need to use two seperate maps as we can't store null in [_cache]
+	// Need to use two separate maps as we can't store null in [_cache]
 	final Map<String, WeakMap<Filterable, bool?>> _contains = {};
 	final Map<String, WeakMap<Filterable, FilterResult?>> _cache = {};
 
