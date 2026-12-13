@@ -230,9 +230,19 @@ class FoolFuukaArchive extends ImageboardSiteArchive {
 			if (thumbnailUrl.host.isEmpty) {
 				thumbnailUrl = Uri.https(baseUrl, thumbnailUrl.toString());
 			}
+			String? tim;
+			if (media['exif'] case String exif) {
+				try {
+					// Some archives truncate the filename to ms instead of us but keep original timestamp in tim field here
+					tim = (json.decode(exif) as Map)['tim']?.toString();
+				}
+				catch (e) {
+					// Do nothing
+				}
+			}
 			return Attachment(
 				board: board,
-				id: serverFilenameParts.first,
+				id: tim ?? serverFilenameParts.first,
 				filename: filename,
 				ext: '.${serverFilenameParts.last}',
 				type: switch (serverFilenameParts.last) {
