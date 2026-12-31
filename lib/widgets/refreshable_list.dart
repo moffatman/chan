@@ -675,9 +675,11 @@ class _RefreshableTreeItems<T extends Object> extends EasyListenable {
 		required this.state
 	});
 
-	Iterable<int> detachedChildIds(int parentId) sync* {
-		final pending = [parentId];
-		final visited = {parentId};
+	Iterable<int> detachedChildIds(RefreshableListItem<T> item) sync* {
+		if (syntheticParents.isEmpty) return;
+		// Walk replies already under this row to find detached groups beneath them.
+		final pending = [item.id, ...item.treeDescendantIds];
+		final visited = pending.toSet();
 		for (int i = 0; i < pending.length; i++) {
 			for (final entry in syntheticParents.entries) {
 				final parent = entry.value;
@@ -828,7 +830,7 @@ class _RefreshableTreeItems<T extends Object> extends EasyListenable {
 					}
 				}
 			}
-			if (!key.representsStubChildren && detachedChildIds(item.id).isNotEmpty) {
+			if (!key.representsStubChildren && syntheticParents.values.any((parent) => parent.id == item.id)) {
 				return TreeItemCollapseType.parentOfDetachedSubtree;
 			}
 			return null;
@@ -1354,7 +1356,6 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 	List<int> _treeBatchBoundaries = [];
 	List<Set<int>> _treeBatchOverrides = [<int>{}];
 	bool _hasRecordedTreeExposure = false;
-	int _lastExposedTreeIndex = -1;
 	bool _needToTransitionNewlyInsertedItems = false;
 	({
 		Map<int, int> treeRootIndexLookup,
@@ -1493,7 +1494,6 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			_treeBatchOverrides = List.generate(_treeBatchBoundaries.length + 1, (_) => <int>{});
 			_syncTreeBatchOverrides(restore: true);
 			_hasRecordedTreeExposure = false;
-			_lastExposedTreeIndex = -1;
 			_lastTree = null;
 			lastUpdateTime = null;
 			_automaticallyCollapsedItems.clear();
@@ -1789,22 +1789,23 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		_treeBatchOverrides[batch].add(id);
 	}
 
-	/// Open-batch arrivals may join an earlier parent if every new placement
-	/// remains below the furthest row reached, regardless of who fetched them.
+	/// Open-batch arrivals may join an earlier parent after the top visible row.
 	bool _placeUnexposedTreeReplies(Iterable<T> accepted) {
 		final adapter = widget.treeAdapter;
 		// Paged trees do not preserve child order, so joining a batch there
 		// would not guarantee insertion after the parent's existing descendants.
 		if (!useTree || adapter == null || !adapter.newRepliesAreLinear || adapter.isPaged ||
-				controller.currentTargetIndex != null || _lastTreeOrder == null ||
-				_lastExposedTreeIndex < 0 || _treeBatchBoundaries.isEmpty) {
+				!_tickersEnabled || widget.useAllDummies || controller.currentTargetIndex != null ||
+				_lastTreeOrder == null || _treeBatchBoundaries.isEmpty) {
 			return false;
 		}
+		final firstVisibleIndex = controller.firstVisibleIndex;
+		if (firstVisibleIndex < 0) return false;
 		final openBatch = _treeBatchBoundaries.length;
 		final rows = controller.items.toList();
 		final items = {for (final item in accepted) if (!adapter.getIsStub(item)) adapter.getId(item): item};
 		final protectedIds = {
-			for (final row in rows.take(_lastExposedTreeIndex + 1))
+			for (final row in rows.take(firstVisibleIndex + 1))
 				if (row.isSyntheticParentOfId != null) ...row.treeDescendantIds
 				else if (!row.representsStubChildren) row.id
 		};
@@ -1835,7 +1836,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				final safe = placed.contains(parent) || safeParents.putIfAbsent(parent, () {
 					// OP replies shown as roots append after the destination batch.
 					if (parent == adapter.opId && adapter.repliesToOPAreTopLevel) {
-						return rows.lastIndexWhere((row) => treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, row.id) == destination) >= _lastExposedTreeIndex;
+						return rows.lastIndexWhere((row) => treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, row.id) == destination) >= firstVisibleIndex;
 					}
 					bool foundParent = false;
 					for (int i = 0; i < rows.length; i++) {
@@ -1843,7 +1844,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 						if (row.id != parent || row.isSyntheticParentOfId != null || row.representsStubChildren) continue;
 						foundParent = true;
 						final ancestors = row.parentIds;
-						for (int j = i + 1; j <= _lastExposedTreeIndex; j++) {
+						for (int j = i + 1; j <= firstVisibleIndex; j++) {
 							final ancestry = rows[j].parentIds;
 							if (ancestry.length <= ancestors.length || ancestry[ancestors.length] != parent ||
 									!listEquals(ancestry.sublist(0, ancestors.length), ancestors)) {
@@ -1923,7 +1924,6 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		final first = controller.firstVisibleIndex;
 		final last = controller.lastVisibleIndex;
 		if (first < 0 || last < first) return;
-		_lastExposedTreeIndex = max(_lastExposedTreeIndex, last);
 		int? exposedBatch;
 		for (int i = first; i <= last; i++) {
 			final built = controller._items[i];
@@ -1938,21 +1938,28 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		if (exposedBatch == null) return;
 		_syncTreeBatchOverrides();
 		final previousCount = _treeBatchBoundaries.length;
-		final keep = min(exposedBatch + 1, previousCount);
 		bool changed = false;
-		if (!_hasRecordedTreeExposure && keep < previousCount) {
-			// Previously persisted fetch batches below the restored viewport are
-			// one unentered tail. Earlier destination assignments stay unchanged.
-			final tail = _treeBatchOverrides.skip(keep).expand((ids) => ids).toSet();
-			_treeBatchOverrides = [..._treeBatchOverrides.take(keep), tail];
-			_treeBatchBoundaries.removeRange(keep, previousCount);
-			changed = true;
-		}
 		if (!_hasRecordedTreeExposure) {
+			// At restore, keep the batches through the top visible row. A later
+			// batch may start onscreen and still be safe to fold into the open tail.
+			int keep = 0;
+			for (int i = 0; i <= first && keep < previousCount; i++) {
+				final row = controller._items[i].item;
+				if (row.representsStubChildren || adapter.getIsStub(row.item)) continue;
+				final id = row.isSyntheticParentOfId ?? row.id;
+				final batch = id == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, id);
+				keep = min(max(keep, batch + 1), previousCount);
+			}
+			if (keep < previousCount) {
+				final tail = _treeBatchOverrides.skip(keep).expand((ids) => ids).toSet();
+				_treeBatchOverrides = [..._treeBatchOverrides.take(keep), tail];
+				_treeBatchBoundaries.removeRange(keep, previousCount);
+				changed = true;
+			}
 			changed |= _placeUnexposedTreeReplies(originalList ?? <T>[]);
 			_hasRecordedTreeExposure = true;
 		}
-		if (exposedBatch == previousCount) {
+		if (_treeBatchBoundaries.length == previousCount && exposedBatch == previousCount) {
 			final acceptedIds = _getLoadedItemIds() ?? <int>{};
 			// Known placeholders already have loading controls. Including their
 			// IDs keeps those controls old; their bodies still need promotions.
@@ -2496,7 +2503,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 					}).map((x) => x.key.last).toSet();
 				}
 				else if (isHidden == TreeItemCollapseType.parentOfDetachedSubtree) {
-					collapsedChildIds = _refreshableTreeItems.detachedChildIds(value.id).toSet();
+					collapsedChildIds = _refreshableTreeItems.detachedChildIds(value).toSet();
 				}
 				else {
 					collapsedChildIds = value.treeDescendantIds;
@@ -2587,13 +2594,16 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 									_refreshableTreeItems.didUpdate();
 								}
 								else {
-									final detachedIds = _refreshableTreeItems.detachedChildIds(value.id).toSet();
+									final detachedIds = _refreshableTreeItems.detachedChildIds(value).toSet();
 									if (detachedIds.isNotEmpty) {
 										final adapter = widget.treeAdapter!;
 										final batch = value.id == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, value.id);
 										for (final item in originalList ?? <T>[]) {
 											final id = adapter.getId(item);
-											if (adapter.getIsStub(item) || !detachedIds.contains(id)) continue;
+											if (adapter.getIsStub(item) || !detachedIds.contains(id) ||
+													treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, id) <= batch) {
+												continue;
+											}
 											_moveToTreeBatch(id, batch);
 										}
 										_lastTree = null;
@@ -4604,17 +4614,6 @@ class RefreshableListController<T extends Object> extends ChangeNotifier {
 			_items[0].item = items[0];
 		}
 		else if (!listEquals(items, this.items.toList())) {
-			final listState = state;
-			if (listState != null && listState._lastExposedTreeIndex >= 0) {
-				// Keep the protected prefix anchored when rows are inserted, removed,
-				// or explicitly moved. Cyclic threads can remove its final row.
-				final indices = {for (int i = 0; i < items.length; i++) items[i]._key: i};
-				int last = -1;
-				for (final row in _items.take(listState._lastExposedTreeIndex + 1)) {
-					last = max(last, indices[row.item._key] ?? -1);
-				}
-				listState._lastExposedTreeIndex = last;
-			}
 			final oldCachedHeights = (state?.useTree == _useTree) ? <RefreshableListItem<T>, double>{
 				for (final item in _items)
 					if (item.cachedHeight != null)
