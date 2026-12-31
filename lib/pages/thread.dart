@@ -2329,11 +2329,11 @@ class ThreadPageState extends State<ThreadPage> {
 																							style: style
 																						),
 																						if (unseenCount > 0) Text(
-																							' ($unseenCount unseen)',
+																							collapsedChildIds.length == unseenCount ? ' unseen ' : ' ($unseenCount unseen)',
 																							style: style
 																						)
 																						else if (newCount > 0) Text(
-																							' ($newCount new)',
+																							collapsedChildIds.length == newCount ? ' new ' : ' ($newCount new)',
 																							style: style
 																						)
 																					]
