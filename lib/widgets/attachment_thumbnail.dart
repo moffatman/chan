@@ -4,11 +4,11 @@ import 'package:chan/models/attachment.dart';
 import 'package:chan/services/apple.dart';
 import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/imageboard.dart';
+import 'package:chan/services/attachment_image_provider.dart';
 import 'package:chan/services/network_image_provider.dart';
 import 'package:chan/services/settings.dart';
 import 'package:chan/services/theme.dart';
 import 'package:chan/services/thumbnailer.dart';
-import 'package:chan/services/util.dart';
 import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/attachment_viewer.dart';
@@ -200,7 +200,7 @@ class AttachmentThumbnail extends StatelessWidget {
 		required Settings settings,
 		required double effectiveWidth,
 		required double effectiveHeight,
-		required bool forceFullQuality
+		required bool useOriginal
 	}) {
 		final spoiler = attachment.spoiler && !revealSpoilers;
 		final s = site ?? context.watch<ImageboardSite?>();
@@ -213,16 +213,9 @@ class AttachmentThumbnail extends StatelessWidget {
 				)
 			);
 		}
-		bool resize = false;
-		String url = attachment.thumbnailUrl;
-		if ((
-			forceFullQuality ||
-			(overrideFullQuality ?? (settings.fullQualityThumbnails && !attachment.isRateLimited))
-		) && attachment.type == AttachmentType.image) {
-			resize = true;
-			url = attachment.url;
-		}
-		if (spoiler && !settings.alwaysShowSpoilers) {
+		String url = useOriginal ? attachment.url : attachment.thumbnailUrl;
+		final spoilerPlaceholder = spoiler && !settings.alwaysShowSpoilers;
+		if (spoilerPlaceholder) {
 			url = s.getSpoilerImageUrl(
 				attachment,
 				thread: context.read<PostSpanZoneData?>()?.primaryThreadState?.thread
@@ -254,25 +247,23 @@ class AttachmentThumbnail extends StatelessWidget {
 				)
 			));
 		}
-		final uri = Uri.parse(url);
-		ImageProvider image = CNetworkImageProvider(
-			url,
-			client: s.client,
-			cache: true,
-			headers: {
-				...s.getHeaders(attachment, uri),
-				if (attachment.useRandomUseragent) 'user-agent': makeRandomUserAgent()
-			},
-			afterFirstLoad: () {
-				if (url == attachment.url) {
-					// Thie a is a full-quality thumbnail
-					if (!forceFullQuality) {
-						// Forced thumbnails are already known to be cached, don't report it
-						AttachmentCache.onCached(attachment, this);
-					}
-				}
-			}
-		);
+		ImageProvider image;
+		if (!spoilerPlaceholder && (useOriginal || url == attachment.url)) {
+			image = AttachmentImageProvider(attachment, s);
+		}
+		else {
+			image = CNetworkImageProvider(
+				url,
+				client: s.client,
+				headers: s.getHeaders(attachment, Uri.parse(url)),
+				cache: true,
+				onCacheMiss: spoilerPlaceholder ? null : (file) => AttachmentCache.restoreThumbnail(
+					s.imageboard?.key,
+					attachment,
+					file
+				)
+			);
+		}
 		if (url.endsWith('.gif') || url.endsWith('.webp') /* might be animated WebP */) {
 			image = OneFrameImageProvider(image);
 		}
@@ -292,7 +283,7 @@ class AttachmentThumbnail extends StatelessWidget {
 				height: targetHeight ? pixelation : null,
 			);
 		}
-		else if (resize && effectiveWidth.isFinite && effectiveHeight.isFinite) {
+		else if (useOriginal && effectiveWidth.isFinite && effectiveHeight.isFinite) {
 			filterQuality = FilterQuality.low;
 			image = ExtendedResizeImage(
 				image,
@@ -369,6 +360,9 @@ class AttachmentThumbnail extends StatelessWidget {
 						);
 					}
 					else if (loadstate.extendedImageLoadState == LoadState.completed) {
+						if (attachment.isRateLimited && !spoilerPlaceholder && url != attachment.url) {
+							AttachmentCache.storeOfflineThumbnail(s.imageboard?.key, attachment);
+						}
 						attachment.width ??= loadstate.extendedImageInfo?.image.width;
 						attachment.height ??= loadstate.extendedImageInfo?.image.height;
 					}
@@ -424,29 +418,33 @@ class AttachmentThumbnail extends StatelessWidget {
 			effectiveWidth = effectiveHeight;
 			effectiveHeight = tmp;
 		}
+		Widget thumbnail(bool useOriginal) => _build(
+			context: context,
+			settings: settings,
+			effectiveWidth: effectiveWidth,
+			effectiveHeight: effectiveHeight,
+			useOriginal: useOriginal
+		);
+		if (attachment.type != AttachmentType.image) {
+			return thumbnail(false);
+		}
+		if (overrideFullQuality ?? (settings.fullQualityThumbnails && !attachment.isRateLimited)) {
+			return thumbnail(true);
+		}
+		if (attachment.spoiler && !revealSpoilers && !settings.alwaysShowSpoilers) {
+			return thumbnail(false);
+		}
 		if (effectiveWidth <= 125 && effectiveHeight <= 125 && !attachment.thumbnailUrl.startsWith(thumbsApiPrefix)) {
 			// Don't even try to monitor for HQ caching
-			return _build(
-				context: context,
-				settings: settings,
-				effectiveWidth: effectiveWidth,
-				effectiveHeight: effectiveHeight,
-				forceFullQuality: false
-			);
+			return thumbnail(false);
 		}
+		final imageboardKey = (site ?? context.watch<ImageboardSite?>())?.imageboard?.key;
+		final originalCacheTarget = AttachmentCache.target(imageboardKey, attachment);
 		return StreamBuilder(
-			stream: AttachmentCache.stream.where((e) => e.$1.url == attachment.url && e.$2 != this),
+			stream: AttachmentCache.cached.where((cached) => cached == originalCacheTarget),
 			builder: (context, _) => FutureBuilder(
-				future: AttachmentCache.optimisticallyFindFile(attachment),
-				builder: (context, snapshot) {
-					return _build(
-						context: context,
-						settings: settings,
-						effectiveWidth: effectiveWidth,
-						effectiveHeight: effectiveHeight,
-						forceFullQuality: snapshot.hasData
-					);
-				}
+				future: AttachmentCache.find(originalCacheTarget),
+				builder: (context, snapshot) => thumbnail(snapshot.hasData)
 			)
 		);
 	}

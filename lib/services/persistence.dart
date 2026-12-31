@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:chan/main.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/tree_batches.dart';
 import 'package:chan/models/attachment.dart';
 import 'package:chan/models/board.dart';
@@ -25,6 +27,7 @@ import 'package:chan/services/media.dart';
 import 'package:chan/services/network_logging.dart';
 import 'package:chan/services/pick_attachment.dart';
 import 'package:chan/services/settings.dart';
+import 'package:chan/services/soundposts.dart';
 import 'package:chan/services/thread_watcher.dart';
 import 'package:chan/services/tls.dart';
 import 'package:chan/services/util.dart';
@@ -32,23 +35,27 @@ import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/widgets/shareable_posts.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:cookie_jar/cookie_jar.dart';
+import 'package:crypto/crypto.dart' show md5;
 import 'package:extended_image_library/extended_image_library.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart' as webview;
 import 'package:hive_flutter/hive_flutter.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import 'package:chan/util.dart';
 part 'persistence.g.dart';
 
+const _conversionsDir = 'conversions';
+const _imagesDir = 'images';
 const _knownCacheDirs = {
-	cacheImageFolderName: 'Images',
-	'httpcache': 'Videos',
-	'webmcache': 'Converted videos',
+	AttachmentCache.folder: Persistence.cachedMediaLabel,
+	_conversionsDir: 'Converted media',
+	_imagesDir: 'Network images',
 	'spancache': 'Decoded posts',
-	'sharecache': 'Media exported for sharing',
+	'inboxcache': 'Files picked for posting',
 	'webpickercache': 'Images picked from web'
 };
 
@@ -226,9 +233,22 @@ class Persistence extends ChangeNotifier {
 	static late final Directory temporaryDirectory;
 	static late final Directory documentsDirectory;
 	static final Set<String> alreadyExistingBoxes = {};
-	static late final Directory webmCacheDirectory;
-	static late final Directory httpCacheDirectory;
-	static late final Directory shareCacheDirectory;
+	static late final Directory conversionCacheDirectory;
+	static Directory get _sessionDirectory => temporaryDirectory.dir('chance-temp');
+
+	static Future<Directory> createTemporaryDirectory() async {
+		await _sessionDirectory.create(recursive: true);
+		return _sessionDirectory.createTemp();
+	}
+
+	static Directory get inboxCacheDirectory => temporaryDirectory.dir('inboxcache');
+
+	static Future<Directory> createInboxDirectory() async {
+		// Give each pick a different path, otherwise we might get a stale cached image.
+		await inboxCacheDirectory.create(recursive: true);
+		return inboxCacheDirectory.createTemp();
+	}
+
 	static late final Directory spanCacheDirectory;
 	static late final Directory savedAttachmentsDirectory;
 	static late final CookieJar wifiCookies;
@@ -479,15 +499,9 @@ class Persistence extends ChangeNotifier {
 	}
 
 	static void ensureTemporaryDirectoriesExist() {
-		webmCacheDirectory.createSync(recursive: true);
-		final oldHttpCache = webmCacheDirectory.dir('httpcache');
-		if (oldHttpCache.statSync().type == FileSystemEntityType.directory) {
-			oldHttpCache.renameSync(httpCacheDirectory.path);
-		}
-		httpCacheDirectory.createSync(recursive: true);
+		conversionCacheDirectory.createSync(recursive: true);
 		spanCacheDirectory.createSync(recursive: true);
-		shareCacheDirectory.createSync(recursive: true);
-		temporaryDirectory.dir(cacheImageFolderName).createSync(recursive: true);
+		temporaryDirectory.dir(_imagesDir).createSync(recursive: true);
 	}
 
 	static Future<void> initializeHive({bool forTesting = false}) async {
@@ -565,7 +579,8 @@ class Persistence extends ChangeNotifier {
 
 	/// We used to store cookies in temp dir. Move them to documents dir.
 	static Future<FileStorage> _maybeMigrateCookieStorage(String suffix) async {
-		final oldParent = '${temporaryDirectory.path}$suffix';
+		final oldTemp = isDesktop() ? temporaryDirectory.parent : temporaryDirectory;
+		final oldParent = '${oldTemp.path}$suffix';
 		final newParent = '${documentsDirectory.path}$suffix';
 		final dummyJar = PersistCookieJar();
 		// ignore: invalid_use_of_visible_for_testing_member
@@ -582,11 +597,43 @@ class Persistence extends ChangeNotifier {
 	}
 
 	static Future<void> initializeDirectories() async {
-		temporaryDirectory = (await getTemporaryDirectory()).absolute;
-		webmCacheDirectory = temporaryDirectory.dir('webmcache');
-		httpCacheDirectory = temporaryDirectory.dir('httpcache');
+		final temp = (await getTemporaryDirectory()).absolute;
+		// The temporary directory is shared between applications on desktop.
+		temporaryDirectory = isDesktop() ? temp.dir('chance') : temp;
+		await temporaryDirectory.create(recursive: true);
+		if (isDesktop()) {
+			// webmcache moves later, once we can update drafts.
+			for (final name in [
+				cacheImageFolderName,
+				'spancache',
+				'httpcache',
+				'sharecache'
+			]) {
+				final source = temp.dir(name);
+				final target = temporaryDirectory.dir(name);
+				if (await FileSystemEntity.type(source.path, followLinks: false) == FileSystemEntityType.directory &&
+						!await target.exists()) {
+					try {
+						await source.rename(target.path);
+					}
+					on FileSystemException catch (e) {
+						print('Could not move $source: $e');
+					}
+				}
+			}
+		}
+		cacheImagesDirectory = temporaryDirectory.dir(_imagesDir);
+		if (await _sessionDirectory.exists()) {
+			// This data is always useless upon app relaunch
+			try {
+				await _sessionDirectory.delete(recursive: true);
+			}
+			on FileSystemException catch (e) {
+				print('Could not delete $_sessionDirectory: $e');
+			}
+		}
+		conversionCacheDirectory = temporaryDirectory.dir(_conversionsDir);
 		spanCacheDirectory = temporaryDirectory.dir('spancache');
-		shareCacheDirectory = temporaryDirectory.dir('sharecache');
 		ensureTemporaryDirectoriesExist();
 		documentsDirectory = await getApplicationDocumentsDirectory();
 		for (final file in documentsDirectory.listSync()) {
@@ -599,17 +646,6 @@ class Persistence extends ChangeNotifier {
 
 	static Future<void> initializeStatic() async {
 		appLaunchTime = DateTime.now();
-		try {
-			if (await shareCacheDirectory.exists()) {
-				// This data is always useless upon app relaunch
-				await shareCacheDirectory.delete(recursive: true);
-				// Recreate blank directory
-				await shareCacheDirectory.create(recursive: true);
-			}
-		}
-		catch (e, st) {
-			Future.error(e, st); // Just continue and report error
-		}
 		try {
 			// Boxes were always saved as lowercase, but backups may have been
 			// upper case in the past. Just correct all '*.hive*' to be lower case.
@@ -648,11 +684,7 @@ class Persistence extends ChangeNotifier {
 		// Copy old values
 		JsonCache.instance.embedRegexes.value = settings.deprecatedEmbedRegexes;
 		JsonCache.instance.sites.value = settings.contentSettings.deprecatedSites;
-		if (settings.automaticCacheClearDays < 100000) {
-			// Don't await
-			clearFilesystemCaches(Duration(days: settings.automaticCacheClearDays));
-		}
-		_clearOrphanedSavedAttachments(); // Don't await
+		unawaited(_clearOrphanedSavedAttachments());
 		settings.launchCount++;
 		_startBoxBackupTimer(settingsBox, settingsBoxName);
 		final sharedThreadStateFuture = () async {
@@ -839,21 +871,33 @@ class Persistence extends ChangeNotifier {
 		}
 	}
 
+	static Stream<FileSystemEntity> _clearableCacheRoots({required bool includeAttachments}) async* {
+		if (includeAttachments) {
+			yield AttachmentCache.temporary;
+		}
+		yield* temporaryDirectory.list(followLinks: false).where((f) =>
+			f.basename != AttachmentCache.folder && f.path != _sessionDirectory.path);
+	}
+
+	static const cachedMediaLabel = 'Cached media';
+
 	static Future<Map<String, int>> getFilesystemCacheSizes() async {
 		final folderSizes = <String, int>{};
-		final systemTempDirectory = Persistence.temporaryDirectory;
-		await for (final directory in systemTempDirectory.list()) {
-			int size = 0;
-			final stat = await directory.stat();
-			if (stat.type == FileSystemEntityType.directory) {
-				await for (final subentry in Directory(directory.path).list(recursive: true)) {
-					size += (await subentry.stat()).size;
+		await for (final root in _clearableCacheRoots(includeAttachments: true)) {
+			final label = _knownCacheDirs[root.basename] ?? 'Other';
+			final files = root is Directory ? root.list(recursive: true, followLinks: false) : Stream.value(root);
+			await for (final file in files.handleError((_) {}, test: (e) => e is PathNotFoundException)) {
+				if (file is! File) {
+					continue;
+				}
+				final size = (await file.stat()).size;
+				if (size > 0) {
+					folderSizes[label] = (folderSizes[label] ?? 0) + size;
 				}
 			}
-			else {
-				size = stat.size;
+			if (root.basename == AttachmentCache.folder) {
+				AttachmentCache.temporaryBytes.value = folderSizes[label] ?? 0;
 			}
-			folderSizes.update(_knownCacheDirs[directory.basename] ?? 'Other', (total) => total + size, ifAbsent: () => size);
 		}
 		return folderSizes;
 	}
@@ -872,11 +916,168 @@ class Persistence extends ChangeNotifier {
 		}
 	}
 
-	static Future<void> clearFilesystemCaches(Duration? olderThan) async {
-		if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-			// The temporary directory is shared between applications, it's not safe to clear it. 
+	static Future<void> _migrateLegacyAttachmentCache() async {
+		final temp = temporaryDirectory;
+		final legacyImages = temp.dir(cacheImageFolderName);
+		final legacyConversionDirectory = (isDesktop() ? temp.parent : temp).dir('webmcache');
+		final migrateImages = await legacyImages.exists();
+		final migrateConversions = await legacyConversionDirectory.exists();
+		final downloads = temp.dir('httpcache');
+		// Earlier releases put httpcache inside webmcache.
+		final nestedDownloads = legacyConversionDirectory.dir('httpcache');
+		final downloadDirectories = [
+			if (await downloads.exists()) downloads,
+			if (await nestedDownloads.exists()) nestedDownloads
+		];
+		if (downloadDirectories.isEmpty && !migrateImages && !migrateConversions) {
 			return;
 		}
+
+		// Drafts store absolute paths. Keep their files when the old caches move.
+		Future<void> migrateDrafts(HiveObjectMixin owner, Iterable<DraftPost> drafts) async {
+			bool changed = false;
+			for (final file in drafts.expand((draft) => draft.files)) {
+				if (p.isWithin(legacyConversionDirectory.path, file.path) && await File(file.path).exists()) {
+					final inbox = await createInboxDirectory();
+					final copy = await File(file.path).copy(inbox.file(file.basename).path);
+					file.path = copy.path;
+					changed = true;
+				}
+			}
+			if (changed) {
+				await owner.save();
+			}
+		}
+
+		if (migrateConversions) {
+			await migrateDrafts(settings, [
+				...tabs.tryMap((tab) => tab.draft),
+				...settings.browserStateBySite.values.expand((state) => state.outbox)
+			]);
+			for (final state in sharedThreadStateBox.values) {
+				if (state.draft != null) {
+					await migrateDrafts(state, [state.draft!]);
+				}
+			}
+		}
+
+		final conversionTargetsByPath = <String, CacheTarget?>{};
+
+		Future<void> moveToAttachmentCache(CacheTarget target, File source) async {
+			final destination = AttachmentCache.file(target);
+			if (await destination.exists()) {
+				return;
+			}
+			await destination.parent.create(recursive: true);
+			await source.rename(destination.path);
+		}
+
+		Future<void> migrateAttachment(String imageboardKey, Attachment attachment) async {
+			if (migrateImages && attachment.type == AttachmentType.image) {
+				final file = legacyImages.file(keyToMd5(attachment.url));
+				if (await file.exists()) {
+					await moveToAttachmentCache(AttachmentCache.target(imageboardKey, attachment), file);
+				}
+				return;
+			}
+			if (!attachment.type.usesVideoPlayer || (downloadDirectories.isEmpty && !migrateConversions)) {
+				return;
+			}
+			final uri = Uri.tryParse(attachment.url);
+			if (uri == null || uri.host.isEmpty || uri.pathSegments.isEmpty) {
+				return;
+			}
+			final isPlaylist = uri.path.endsWith('.m3u8');
+
+			// The old downloader used the same path for partial and complete files.
+			// An m3u8 alone is useless offline. Look for its converted MP4 below.
+			if (downloadDirectories.isNotEmpty && !isPlaylist && attachment.sizeInBytes != null) {
+				final digest = base64Url.encode(md5.convert(utf8.encode(attachment.url)).bytes);
+				for (final directory in downloadDirectories) {
+					final file = directory.file(digest);
+					if ((await file.stat()).size == attachment.sizeInBytes) {
+						await moveToAttachmentCache(AttachmentCache.target(imageboardKey, attachment), file);
+						break;
+					}
+				}
+			}
+
+			if (!migrateConversions || (!isPlaylist && attachment.type != AttachmentType.webm)) {
+				return;
+			}
+			final file = MediaConversion.toMp4(uri).getDestination(directory: legacyConversionDirectory);
+			if (!p.isWithin(legacyConversionDirectory.path, file.path) || !await file.exists()) {
+				return;
+			}
+			final conversionTarget = AttachmentCache.target(imageboardKey, attachment, AttachmentRepresentation.convertedMp4);
+			// The old filename could also refer to a different query or audio source.
+			if (uri.hasQuery || attachment.soundSource != null ||
+					(conversionTargetsByPath.containsKey(file.path) && conversionTargetsByPath[file.path] != conversionTarget)) {
+				conversionTargetsByPath[file.path] = null;
+			}
+			else {
+				conversionTargetsByPath[file.path] = conversionTarget;
+			}
+		}
+
+		for (final state in sharedThreadStateBox.values.toList()) {
+			final thread = await state.getThread();
+			if (thread == null) {
+				continue;
+			}
+			for (final attachment in {
+				...thread.attachments,
+				...thread.posts_.expand((post) => post.attachments)
+			}) {
+				await migrateAttachment(state.imageboardKey, attachment);
+			}
+		}
+		for (final site in settings.savedPostsBySite.entries) {
+			for (final saved in site.value.values.toList()) {
+				for (final attachment in saved.post.attachments) {
+					await migrateAttachment(site.key, attachment);
+				}
+			}
+		}
+		for (final entry in conversionTargetsByPath.entries) {
+			if (entry.value case final conversionTarget?) {
+				await moveToAttachmentCache(conversionTarget, File(entry.key));
+			}
+		}
+		for (final directory in downloadDirectories) {
+			if (p.isWithin(temp.path, directory.path)) {
+				await directory.delete(recursive: true);
+			}
+		}
+		if (migrateImages) {
+			// Keep thumbnails and other network images under their existing keys.
+			await legacyImages.rename(temp.dir(_imagesDir).path);
+		}
+		if (migrateConversions) {
+			await legacyConversionDirectory.rename(conversionCacheDirectory.path);
+		}
+	}
+
+	static Future<void> initializeAttachmentCache() async {
+		await MediaScan.initializeStatic();
+		try {
+			await _migrateLegacyAttachmentCache();
+		}
+		catch (e, st) {
+			print('Attachment cache import failed: $e\n$st');
+		}
+		await AttachmentCache.initialize();
+	}
+
+	static Future<void> _trimFilesystemCaches(Set<String> retainedThreadKeys, Duration? olderThan) async {
+		await AttachmentCache.trim(retainedThreadKeys: retainedThreadKeys);
+		if (olderThan != null) {
+			await clearFilesystemCaches(olderThan);
+		}
+		await MediaScan.pruneFileScans();
+	}
+
+	static Future<void> clearFilesystemCaches(Duration? olderThan) async {
 		try {
 			DateTime? deadline;
 			if (olderThan != null) {
@@ -884,10 +1085,25 @@ class Persistence extends ChangeNotifier {
 			}
 			int deletedSize = 0;
 			int deletedCount = 0;
-			await for (final child in temporaryDirectory.list(recursive: true).handleError(
+			final directories = <Directory>[];
+			// Delete all also covers files outside the current thread layout.
+			await for (final child in _clearableCacheRoots(includeAttachments: deadline == null).asyncExpand((root) async* {
+				if (root is Directory) {
+					if (deadline == null && root.path != AttachmentCache.temporary.path) {
+						directories.add(root);
+					}
+					yield* root.list(recursive: true, followLinks: false);
+				}
+				else {
+					yield root;
+				}
+			}).handleError(
 				(e) => print('Ignoring list error $e'),
-				test: (e) => e is FileSystemException)
-			) {
+				test: (e) => e is FileSystemException
+			)) {
+				if (child is Link) {
+					continue;
+				}
 				final stat = await child.stat();
 				if (stat.type == FileSystemEntityType.file) {
 					// Probably something from file_pickers
@@ -902,32 +1118,31 @@ class Persistence extends ChangeNotifier {
 						}
 					}
 				}
-				else if (stat.type == FileSystemEntityType.directory) {
-					final dir = Directory(child.path);
-					if (!await dir.exists()) {
-						// Might have been deleted already, and we are in a cached recursive listing
-						continue;
-					}
-					try {
-						if (!await dir.list().isEmpty) {
-							// Don't delete non-empty directories
-							continue;
-						}
-					}
-					on PathNotFoundException {
-						// Race condition - deleted already?
-						continue;
-					}
-					if ((deadline == null || stat.accessed.isBefore(deadline))) {
-						deletedCount++;
-						try {
-							await dir.delete();
-						}
-						catch (e) {
-							print('Error deleting directory: $e');
-						}
+				else if (child is Directory && (deadline == null || stat.accessed.isBefore(deadline))) {
+					directories.add(child);
+				}
+			}
+			// Recursive listings visit parents first. Only delete directories left empty
+			// after removing the expired files and their subdirectories.
+			for (final dir in directories.reversed) {
+				try {
+					if (await dir.list(followLinks: false).isEmpty) {
+						await dir.delete();
 					}
 				}
+				on PathNotFoundException {
+					// Already removed.
+				}
+				on FileSystemException catch (e) {
+					print('Error deleting directory: $e');
+				}
+			}
+			if (deadline == null) {
+				AttachmentCache.onTemporaryCacheCleared();
+				await MediaScan.pruneFileScans();
+			}
+			if (isDesktop()) {
+				return;
 			}
 			final oldSavedThumbnailsDir = documentsDirectory.dir('saved_attachments_thumbs');
 			if ((await oldSavedThumbnailsDir.stat()).type == FileSystemEntityType.directory) {
@@ -965,9 +1180,6 @@ class Persistence extends ChangeNotifier {
 			if ((await FilePicker.platform.clearTemporaryFiles()) ?? false) {
 				print('Deleted FilePicker junk');
 			}
-			if (olderThan == null) {
-				await MediaScan.clearCache();
-			}
 		}
 		finally {
 			ensureTemporaryDirectoriesExist();
@@ -976,25 +1188,34 @@ class Persistence extends ChangeNotifier {
 		}
 	}
 
-	static Future<void> cleanupThreads(List<Imageboard> imageboards, Duration olderThan) async {
-		final deadline = DateTime.now().subtract(olderThan);
-		final toPreserve = imageboards.expand((imageboard) => imageboard.persistence.savedPosts.values.map((v) => '${imageboard.key}/${v.post.board.toLowerCase()}/${v.post.threadId}')).toSet();
-		toPreserve.addAll(imageboards.expand((imageboard) => imageboard.persistence.browserState.threadWatches.keys.map((v) => '${imageboard.key}/${v.board.toLowerCase()}/${v.id}')));
-		toPreserve.addAll(tabs.map((t) => '${t.imageboardKey}/${t.thread?.board.toLowerCase()}/${t.thread?.id}'));
-		final toDelete = sharedThreadStateBox.mapEntries.where((entry) {
-			final ts = entry.value;
-			return ts.youIds.isEmpty // no replies
-				  && ts.lastOpenedTime.isBefore(deadline) // not opened recently
-					&& (ts.savedTime == null) // not saved
-				  && (!toPreserve.contains(entry.key)); // connect to a saved post or thread watch
-		}).map((e) => e.key).toList();
-		if (toDelete.isNotEmpty) {
-			print('Deleting ${toDelete.length} thread states');
-			await sharedThreadStateBox.deleteAll(toDelete);
+	static Future<void> cleanupThreads(Iterable<Imageboard> imageboards) async {
+		final openThreads = tabs.tryMap((tab) => tab.threadStateBoxKey).toSet();
+		Duration? olderThan;
+		if (settings.automaticCacheClearDays < 100000) {
+			olderThan = Duration(days: settings.automaticCacheClearDays);
+			final deadline = DateTime.now().subtract(olderThan);
+			final toPreserve = {...openThreads};
+			for (final imageboard in imageboards) {
+				toPreserve.addAll(imageboard.persistence.savedPosts.values.map((v) => getThreadStateBoxKey(imageboard.key, v.post.threadIdentifier)));
+				toPreserve.addAll(imageboard.persistence.browserState.threadWatches.keys.map((v) => getThreadStateBoxKey(imageboard.key, v)));
+			}
+			final toDelete = sharedThreadStateBox.mapEntries.where((entry) {
+				final ts = entry.value;
+				return !ts.keepMediaOffline && ts.youIds.isEmpty // no replies
+					&& ts.lastOpenedTime.isBefore(deadline) // not opened recently
+					&& ts.savedTime == null // not saved
+					&& !toPreserve.contains(entry.key); // open tab, saved post or thread watch
+			}).map((e) => e.key).toList();
+			if (toDelete.isNotEmpty) {
+				print('Deleting ${toDelete.length} thread states');
+				await sharedThreadStateBox.deleteAll(toDelete);
+			}
 		}
-		final toPreserve2 = sharedThreadStateBox.keys.toSet();
+
+		final retainedThreadKeys = sharedThreadStateBox.keys.cast<String>().toSet()..addAll(openThreads);
+		unawaited(_trimFilesystemCaches(retainedThreadKeys, olderThan));
 		final cachedThreadKeys = sharedThreadsBox.keys.toSet();
-		cachedThreadKeys.removeAll(toPreserve2);
+		cachedThreadKeys.removeAll(retainedThreadKeys);
 		if (cachedThreadKeys.isNotEmpty) {
 			print('Deleting ${cachedThreadKeys.length} cached threads');
 			await sharedThreadsBox.deleteAll(cachedThreadKeys);
@@ -1005,7 +1226,7 @@ class Persistence extends ChangeNotifier {
 				if (file.statSync().type == FileSystemEntityType.file && file.path.endsWith('.bin')) {
 					// After spancache/, before .bin
 					final key = file.path.substring(spanCacheDirPathLen + 1, file.path.length - 4);
-					if (!toPreserve2.contains(key)) {
+					if (!retainedThreadKeys.contains(key)) {
 						print('Deleting $key cached spans');
 						file.deleteSync();
 					}
@@ -1017,9 +1238,9 @@ class Persistence extends ChangeNotifier {
 	Future<void> deleteAllData() async {
 		settings.savedPostsBySite.remove(imageboardKey);
 		settings.browserStateBySite.remove(imageboardKey);
-		for (final ts in sharedThreadStateBox.values) {
+		for (final ts in sharedThreadStateBox.values.toList()) {
 			if (ts.imageboardKey == imageboardKey) {
-				ts.delete();
+				await ts.delete();
 			}
 		}
 	}
@@ -1363,9 +1584,9 @@ class Persistence extends ChangeNotifier {
 			savedTime: DateTime.now(),
 			savedExt: ext
 		);
+		await AttachmentCache.storeSavedFile(newSavedAttachment, fullResolutionFile);
 		savedAttachments[attachment.globalId] = newSavedAttachment;
-		await fullResolutionFile.copy(newSavedAttachment.file.path);
-		settings.save();
+		await settings.save();
 		savedAttachmentsListenable.didUpdate();
 		if (savedAttachments.length == 1) {
 			attachmentSourceNotifier.didUpdate();
@@ -1763,6 +1984,8 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 	/// Always has treeBatchBoundaries.length + 1 sets, including empty ones.
 	@HiveField(33, merger: TreeBatchOverridesMerger())
 	List<EfficientlyStoredIntSet> treeBatchOverrides;
+	@HiveField(34, defaultValue: false)
+	bool keepMediaOffline = false;
 
 	Imageboard? get imageboard => ImageboardRegistry.instance.getImageboard(imageboardKey);
 
@@ -2145,11 +2368,31 @@ class PersistentThreadState extends EasyListenable with HiveObjectMixin implemen
 		}
 	}
 
+	Future<void> setKeepMediaOffline(bool keepOffline) async {
+		if (!keepOffline) {
+			AttachmentCache.preloadFor(this)?.cancel();
+		}
+		await AttachmentCache.moveThreadMedia(this, keepOffline: keepOffline);
+		keepMediaOffline = keepOffline;
+		await save();
+	}
+
 	@override
 	Future<void> delete() async {
 		// Don't delete cached thread, it will be cleaned up next launch
 		// This allows time to undo safely
+		if (keepMediaOffline) {
+			AttachmentCache.preloadFor(this)?.cancel();
+			await AttachmentCache.moveThreadMedia(this, keepOffline: false);
+		}
 		await super.delete();
+	}
+
+	Future<void> restore() async {
+		if (keepMediaOffline) {
+			await AttachmentCache.moveThreadMedia(this, keepOffline: true);
+		}
+		await Persistence.sharedThreadStateBox.put(boxKey, this);
 	}
 
 	ThreadIdentifier get identifier => ThreadIdentifier(boardKey.s, id);
@@ -2331,6 +2574,12 @@ class PersistentBrowserTab extends EasyListenable {
 	String? deprecatedDraftSubject;
 	@HiveField(4)
 	String? imageboardKey;
+	String? get threadStateBoxKey {
+		if (imageboardKey == null || thread == null) {
+			return null;
+		}
+		return Persistence.getThreadStateBoxKey(imageboardKey!, thread!);
+	}
 	Imageboard? get imageboard => imageboardKey == null ? null : ImageboardRegistry.instance.getImageboard(imageboardKey!);
 	// Do not persist
 	ThreadPageState? threadPageState;

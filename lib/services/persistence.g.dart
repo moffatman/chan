@@ -459,6 +459,17 @@ class PersistentThreadStateFields {
     fieldName: 'treeBatchOverrides',
     merger: TreeBatchOverridesMerger(),
   );
+  static bool getKeepMediaOffline(PersistentThreadState x) => x.keepMediaOffline;
+  static void setKeepMediaOffline(PersistentThreadState x, bool v) =>
+      x.keepMediaOffline = v;
+  static const int kKeepMediaOffline = 34;
+  static const keepMediaOffline = HiveFieldAdapter<PersistentThreadState, bool>(
+    getter: getKeepMediaOffline,
+    setter: setKeepMediaOffline,
+    fieldNumber: kKeepMediaOffline,
+    fieldName: 'keepMediaOffline',
+    merger: PrimitiveMerger(),
+  );
   static String getBoard(PersistentThreadState x) => x.board;
   static void setBoard(PersistentThreadState x, String v) => x.board = v;
   static const int kBoard = 19;
@@ -523,6 +534,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
     31: PersistentThreadStateFields.draft,
     32: PersistentThreadStateFields.translatedTitle,
     33: PersistentThreadStateFields.treeBatchOverrides,
+    34: PersistentThreadStateFields.keepMediaOffline,
     19: PersistentThreadStateFields.board,
     20: PersistentThreadStateFields.id
   };
@@ -530,7 +542,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
   @override
   PersistentThreadState read(BinaryReader reader) {
     final numOfFields = reader.readByte();
-    final List<dynamic> fields = List.filled(34, null);
+    final List<dynamic> fields = List.filled(35, null);
     fields[7] = <int>[];
     fields[8] = <int>[];
     fields[10] = <int>[];
@@ -544,6 +556,7 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
     fields[22] = true;
     fields[28] = <int>[];
     fields[30] = <int>[];
+    fields[34] = false;
     fields[19] = '';
     fields[20] = 0;
     for (int i = 0; i < numOfFields; i++) {
@@ -591,13 +604,14 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
       ..overrideShowPostIds = (fields[28] as List).cast<int>()
       ..deprecatedReplyOptions = fields[29] as String?
       ..treeBatchBoundaries = (fields[30] as List).cast<int>()
-      ..translatedTitle = fields[32] as String?;
+      ..translatedTitle = fields[32] as String?
+      ..keepMediaOffline = fields[34] as bool;
   }
 
   @override
   void write(BinaryWriter writer, PersistentThreadState obj) {
     writer
-      ..writeByte(33)
+      ..writeByte(34)
       ..writeByte(0)
       ..write(obj.lastSeenPostId)
       ..writeByte(1)
@@ -660,6 +674,8 @@ class PersistentThreadStateAdapter extends TypeAdapter<PersistentThreadState> {
       ..write(obj.translatedTitle)
       ..writeByte(33)
       ..write(obj.treeBatchOverrides)
+      ..writeByte(34)
+      ..write(obj.keepMediaOffline)
       ..writeByte(19)
       ..write(obj.board)
       ..writeByte(20)

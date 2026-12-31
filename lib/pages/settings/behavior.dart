@@ -235,6 +235,11 @@ final behaviorSettings = [
 		},
 		setting: Settings.autoCacheAttachmentsSettingSetting
 	),
+	const SwitchSettingWidget(
+		description: 'Keep media offline when saving a thread',
+		icon: CupertinoIcons.tray_arrow_down,
+		setting: Settings.keepMediaOfflineOnSaveSetting
+	),
 	const SegmentedSettingWidget(
 		description: 'Automatically mute audio',
 		icon: CupertinoIcons.volume_off,

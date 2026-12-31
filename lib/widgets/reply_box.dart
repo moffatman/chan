@@ -61,8 +61,7 @@ Future<File> _moveFileOutOfDocumentsDir(File file) async {
 	if (parentResolved == docsResolved) {
 		// The file is an immediate child of docs dir. This is because of bad picker behaviour
 		// Move it to temp path
-		final parent = Persistence.temporaryDirectory.dir('inboxcache/${DateTime.now().millisecondsSinceEpoch}');
-		await parent.create(recursive: true);
+		final parent = await Persistence.createInboxDirectory();
 		final destPath = parent.child(file.basename);
 		return await file.rename(destPath);
 	}
@@ -91,7 +90,7 @@ const _kNonWebmVideoExts = {'mp4', 'mov', 'm4v', 'mkv', 'mpeg', 'avi', '3gp', 'm
 
 class _ReplyBoxFile {
 	PickedAttachment current;
-	PickedAttachment original;
+	final PickedAttachment original;
 	final TextEditingController filenameController;
 	String? get ext => current.file.extensionWithoutDot?.toLowerCase();
 	bool overrideRandomizeFilenames = false;
@@ -189,7 +188,7 @@ class ReplyBoxState extends State<ReplyBox> {
 
 	String get defaultName => context.read<Persistence?>()?.browserState.postingNames[widget.board] ?? '';
 	ImageboardBoardFlag? get defaultFlag => context.read<Persistence?>()?.browserState.postingFlags[widget.board];
-	
+
 	Future<void> _setInitialAttachments(List<DraftPostFile> files)
 		=> _attachmentsLock.protect(() async {
 		// Maybe it changed while waiting for lock
@@ -468,6 +467,7 @@ class ReplyBoxState extends State<ReplyBox> {
 		text: _textFieldController.text,
 		files: _attachments.map((a) => DraftPostFile(
 			path: a.current.file.path,
+			scan: a.current.scan,
 			spoiler: a.spoiler,
 			overrideFilenameWithoutExtension: a.filenameController.text,
 			overrideRandomizeFilenames: a.overrideRandomizeFilenames
@@ -671,18 +671,13 @@ class ReplyBoxState extends State<ReplyBox> {
 
 	Future<File?> _showTranscodeWindow({
 		required File source,
+		required MediaScan scan,
 		int? size,
 		int? maximumSize,
-		bool? audioPresent,
 		bool? audioAllowed,
-		String? codec,
 		Map<String, Set<String>> allowedCodecs = const {},
-		int? durationInSeconds,
 		int? maximumDurationInSeconds,
-		int? width,
-		int? height,
 		int? maximumDimension,
-		required bool metadataPresent,
 		required bool metadataAllowed,
 		required bool randomizeChecksum,
 		required MediaConversion transcode,
@@ -690,6 +685,9 @@ class ReplyBoxState extends State<ReplyBox> {
 		required bool showToastIfLong,
 	}) async {
 		final ext = source.path.afterLast('.').toLowerCase();
+		final durationInSeconds = scan.duration?.inSeconds;
+		final width = scan.width;
+		final height = scan.height;
 		final solutions = [
 			if (ext != transcode.outputFileExtension &&
 					!(ext == 'jpeg' && transcode.outputFileExtension == 'jpg') &&
@@ -704,29 +702,30 @@ class ReplyBoxState extends State<ReplyBox> {
 		if (randomizeChecksum) {
 			solutions.add(kRandomizingChecksum);
 		}
-		if (switch((codec, allowedCodecs[ext])) {
+		if (switch((scan.codec, allowedCodecs[ext])) {
 			(String codec_, Set<String> allowedCodecs_) => !allowedCodecs_.contains(codec_),
 			_ => false
 		}) {
 			solutions.add('re-encoding');
 		}
 		transcode.copyStreams = !force && solutions.isEmpty;
-		if (metadataPresent && !metadataAllowed) {
+		if (scan.hasMetadata && !metadataAllowed) {
 			solutions.add('removing metadata');
 		}
-		if (audioPresent == true && audioAllowed == false && transcode.outputFileExtension != 'gif') {
+		if (scan.hasAudio && audioAllowed == false && transcode.outputFileExtension != 'gif') {
 			solutions.add('removing audio');
 		}
 		if (!force && solutions.isEmpty && ['jpg', 'jpeg', 'png', 'gif', 'webm', 'mp4'].contains(ext)) {
 			return source;
 		}
+		transcode.cachedScan = scan;
 		final existingResult = await transcode.getDestinationIfSatisfiesConstraints(tryOriginalFile: false);
 		if (existingResult != null) {
 			if (force) {
 				// Delete current file
 				await existingResult.file.delete();
 			}
-			else if ((audioPresent == true && audioAllowed == true && !existingResult.hasAudio)) {
+			else if (scan.hasAudio && audioAllowed == true && !existingResult.hasAudio) {
 				transcode.requireAudio = true;
 				solutions.add('re-adding audio');
 			}
@@ -813,12 +812,13 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 		});
 		try {
 			final board = context.read<Persistence>().getBoard(widget.board.s);
+			MediaScan? scan;
 			if (!file.uri.pathSegments.last.contains('.')) {
 				// No extension
-				final scan = await MediaScan.scan(file.uri);
+				scan = await MediaScan.scan(file.uri);
 				// Rename it with extension
-				await Persistence.shareCacheDirectory.create(recursive: true);
-				file = await file.copy(Persistence.shareCacheDirectory.child('${file.uri.pathSegments.last}.${scan.guessExtension}'));
+				final dir = await Persistence.createInboxDirectory();
+				file = await file.copy(dir.child('${file.uri.pathSegments.last}.${scan.guessExtension}'));
 			}
 			if (file.path.endsWith('.pvt')) {
 				// Live Photo (it's a directory)
@@ -872,6 +872,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 			}
 			String ext = file.uri.pathSegments.last.afterLast('.').toLowerCase();
 			if (ext == 'jpg' || ext == 'jpeg' || ext == 'heic') {
+				scan = null;
 				file = await FlutterExifRotation.rotateImage(path: file.path);
 				file = await _moveFileOutOfDocumentsDir(file);
 			}
@@ -885,12 +886,15 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 			}
 			final stat = await file.stat();
 			int size = stat.size;
-			MediaScan scan = await MediaScan.scan(file.uri);
+			if (originalAttachment != null && originalAttachment.file.path == file.path) {
+				scan = originalAttachment.scan;
+			}
+			scan ??= await MediaScan.scan(file.uri);
 			if (scan.forceFormat == 'mjpeg') {
 				// TODO: Just check codec. so it applies to all renames?
 				// Wrong file extension, rename it
-				await Persistence.shareCacheDirectory.create(recursive: true);
-				file = await file.copy(Persistence.shareCacheDirectory.child('${file.uri.pathSegments.last}.jpeg'));
+				final dir = await Persistence.createInboxDirectory();
+				file = await file.copy(dir.child('${file.uri.pathSegments.last}.jpeg'));
 				ext = 'jpg';
 				scan = await MediaScan.scan(file.uri);
 			}
@@ -922,8 +926,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 					source: file,
 					size: size,
 					maximumSize: forceMaximumSizeInBytes ?? board.maxImageSizeBytes,
-					width: scan.width,
-					height: scan.height,
+					scan: scan,
 					maximumDimension: forceMaximumDimension ?? settings.maximumImageUploadDimension,
 					transcode: forceWebpToPng ? MediaConversion.toPng(
 						file.uri,
@@ -938,7 +941,6 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 						removeMetadata: settings.removeMetadataOnUploadedFiles,
 						randomizeChecksum: randomizeChecksum
 					),
-					metadataPresent: scan.hasMetadata,
 					metadataAllowed: !settings.removeMetadataOnUploadedFiles,
 					randomizeChecksum: randomizeChecksum,
 					force: forceConvert,
@@ -950,8 +952,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 					source: file,
 					size: size,
 					maximumSize: forceMaximumSizeInBytes ?? board.maxImageSizeBytes,
-					width: scan.width,
-					height: scan.height,
+					scan: scan,
 					maximumDimension: forceMaximumDimension ?? settings.maximumImageUploadDimension,
 					transcode: forcePngToJpg ? MediaConversion.toJpg(
 						file.uri,
@@ -966,7 +967,6 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 						removeMetadata: settings.removeMetadataOnUploadedFiles,
 						randomizeChecksum: randomizeChecksum
 					),
-					metadataPresent: scan.hasMetadata,
 					metadataAllowed: !settings.removeMetadataOnUploadedFiles,
 					randomizeChecksum: randomizeChecksum,
 					force: forceConvert,
@@ -976,7 +976,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 			else if (ext == 'gif') {
 				file = await _showTranscodeWindow(
 					source: file,
-					metadataPresent: scan.hasMetadata,
+					scan: scan,
 					metadataAllowed: !settings.removeMetadataOnUploadedFiles,
 					size: size,
 					maximumSize: forceMaximumSizeInBytes ?? board.maxImageSizeBytes,
@@ -1003,13 +1003,10 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 				file = await _showTranscodeWindow(
 					source: file,
 					audioAllowed: board.webmAudioAllowed,
-					audioPresent: scan.hasAudio,
+					scan: scan,
 					size: size,
 					maximumSize: forceMaximumSizeInBytes ?? board.maxWebmSizeBytes ?? board.maxImageSizeBytes,
-					durationInSeconds: scan.duration?.inSeconds,
 					maximumDurationInSeconds: board.maxWebmDurationSeconds,
-					width: scan.width,
-					height: scan.height,
 					maximumDimension: forceMaximumDimension ?? settings.maximumImageUploadDimension,
 					transcode: forceVideoToGif ? MediaConversion.toGif(
 						file.uri,
@@ -1026,7 +1023,6 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 						removeMetadata: settings.removeMetadataOnUploadedFiles,
 						randomizeChecksum: randomizeChecksum
 					),
-					metadataPresent: scan.hasMetadata,
 					metadataAllowed: !settings.removeMetadataOnUploadedFiles,
 					randomizeChecksum: randomizeChecksum,
 					force: forceConvert,
@@ -1037,13 +1033,9 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 				file = await _showTranscodeWindow(
 					source: file,
 					audioAllowed: board.webmAudioAllowed,
-					audioPresent: scan.hasAudio,
-					codec: scan.codec,
+					scan: scan,
 					allowedCodecs: {'mp4': {'h264'}},
-					durationInSeconds: scan.duration?.inSeconds,
 					maximumDurationInSeconds: board.maxWebmDurationSeconds,
-					width: scan.width,
-					height: scan.height,
 					maximumDimension: forceMaximumDimension ?? settings.maximumImageUploadDimension,
 					size: size,
 					maximumSize: forceMaximumSizeInBytes ?? board.maxWebmSizeBytes,
@@ -1070,7 +1062,6 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 						removeMetadata: settings.removeMetadataOnUploadedFiles,
 						randomizeChecksum: randomizeChecksum
 					)),
-					metadataPresent: scan.hasMetadata,
 					metadataAllowed: !settings.removeMetadataOnUploadedFiles,
 					randomizeChecksum: randomizeChecksum,
 					force: forceConvert,
@@ -1081,14 +1072,17 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 				throw Exception('Unsupported file type: $ext');
 			}
 			if (file != null) {
-				final newAttachment = (
-					file: file,
-					scan: await MediaScan.scan(file.uri),
-					stat: await file.stat(),
-					md5: await calculateMD5(file)
-				);
+				PickedAttachment current = originalAttachment2;
+				if (file.path != originalAttachment2.file.path) {
+					current = (
+						file: file,
+						scan: await MediaScan.scan(file.uri),
+						stat: await file.stat(),
+						md5: await calculateMD5(file)
+					);
+				}
 				return _ReplyBoxFile(
-					current: newAttachment,
+					current: current,
 					original: originalAttachment2,
 					initialFilename: filenameWithoutExtension ?? file.basenameWithoutExtension,
 					spoiler: spoiler,
@@ -1461,6 +1455,9 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 				post.removeListener(listener);
 				_submittingPosts.remove(post);
 				widget.onReplyPosted(post.post.board, state.result);
+				if (!mounted) {
+					return;
+				}
 				mediumHapticFeedback();
 				final nextPost = state.next;
 				if (post == postingPost.value) {
@@ -1944,7 +1941,11 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 																						color: Colors.red,
 																						width: originalWidth * quality,
 																						height: originalHeight * quality,
-																						child: MediaThumbnail(uri: file.current.file.uri, fit: BoxFit.contain)
+																						child: MediaThumbnail(
+																							uri: file.current.file.uri,
+																							scan: file.current.scan,
+																							fit: BoxFit.contain
+																						)
 																					)
 																				]
 																			)
@@ -2186,7 +2187,11 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 									}
 									return CurvedRectTween(curve: Curves.ease, begin: startRect, end: endRect);
 								},
-								child: MediaThumbnail(uri: file.current.file.uri, fit: BoxFit.contain)
+								child: MediaThumbnail(
+									uri: file.current.file.uri,
+									scan: file.current.scan,
+									fit: BoxFit.contain
+								)
 							),
 							onTap: () async {
 								showGalleryPretagged(
@@ -2382,6 +2387,10 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 											nextPost.subject = null;
 											final threadState = imageboard.persistence.getThreadState(ThreadIdentifier(widget.board.s, receipt.id));
 											threadState.draft = nextPost;
+											await threadState.save();
+											if (!mounted) {
+												return;
+											}
 											_reset();
 										}
 									}
@@ -2483,7 +2492,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 									return;
 								}
 							}
-							final newFile = await downloadToShareCache(
+							final newFile = await downloadTemporaryFile(
 								context: context,
 								url: Uri.parse(proposed.imageUrl)
 							);
@@ -2667,7 +2676,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 															if (!filename.contains('.')) {
 																filename += '.${content.mimeType.afterLast('/')}';
 															}
-															final f = Persistence.shareCacheDirectory.file('${DateTime.now().millisecondsSinceEpoch}/$filename');
+															final f = (await Persistence.createInboxDirectory()).file(FileBasename.get(filename));
 															await f.create(recursive: true);
 															await f.writeAsBytes(data, flush: true);
 															await _addAttachment(f);
@@ -3103,7 +3112,11 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 																	maxWidth: 32,
 																	maxHeight: 32
 																),
-																child: MediaThumbnail(uri: attachment.current.file.uri, fontSize: 12)
+																child: MediaThumbnail(
+																	uri: attachment.current.file.uri,
+																	scan: attachment.current.scan,
+																	fontSize: 12
+																)
 															)
 														),
 													]

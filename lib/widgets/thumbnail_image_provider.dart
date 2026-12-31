@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 
 class ThumbnailImageProvider extends ImageProvider<ThumbnailImageProvider> {
 	final Uri uri;
+	final MediaScan? scan;
 	final Map<String, String> headers;
 	final String extraCookie;
 	final bool deduplicateCookie;
@@ -13,6 +14,7 @@ class ThumbnailImageProvider extends ImageProvider<ThumbnailImageProvider> {
 
 	ThumbnailImageProvider({
 		required this.uri,
+		this.scan,
 		this.headers = const {},
 		this.extraCookie = '',
 		this.deduplicateCookie = false,
@@ -30,6 +32,7 @@ class ThumbnailImageProvider extends ImageProvider<ThumbnailImageProvider> {
 					bytes = await conversion.getDestination().readAsBytes();
 				}
 				else {
+					conversion.cachedScan = scan;
 					final result = await conversion.start();
 					bytes = await result.file.readAsBytes();
 				}

@@ -4,12 +4,14 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:chan/models/attachment.dart';
 import 'package:chan/services/cloudflare.dart';
 import 'package:chan/services/cookies.dart';
 import 'package:chan/services/m3u8.dart';
 import 'package:chan/services/media.dart';
-import 'package:chan/services/persistence.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/settings.dart';
+import 'package:chan/services/soundposts.dart';
 import 'package:chan/services/util.dart';
 import 'package:chan/sites/imageboard_site.dart';
 import 'package:chan/util.dart';
@@ -60,13 +62,66 @@ class StreamingMP4ConvertingFile implements StreamingMP4ConversionResult {
 	});
 }
 
+class CachingDownload {
+	final VideoServer _server;
+	final String _digest;
+	final _CachingFile _transfer;
+	bool _disposed = false;
+
+	CachingDownload._(this._server, this._digest, this._transfer) {
+		_transfer.users++;
+	}
+
+	Uri get url => _server._getUri(_digest, _transfer.uri);
+	Future<File> get complete => _transfer.completer.future;
+
+	Future<void> dispose() async {
+		if (_disposed) {
+			return;
+		}
+		_disposed = true;
+		// Keep the transfer available to new callers until it finishes.
+		if (_transfer.users == 1 && !_transfer.completer.isCompleted) {
+			try {
+				await complete;
+			}
+			catch (_) {
+				// The download failed or was interrupted.
+			}
+		}
+		if (--_transfer.users > 0) {
+			return;
+		}
+		if (_server._caches[_digest] == _transfer) {
+			_server._caches.remove(_digest);
+			_transfer.dispose();
+			final temporary = _server._temporaryFile(_digest);
+			if (!_transfer._interrupted && _transfer.file.path == temporary.path) {
+				try {
+					await temporary.delete();
+				}
+				on PathNotFoundException {
+					// Already purged.
+				}
+			}
+		}
+		await Future.wait(_transfer.children.values.map((child) => child.then(
+			(download) => download.dispose(),
+			onError: (Object _) {} // No handle if the request failed to start.
+		)));
+	}
+}
+
 class _CachingFile extends EasyListenable {
+	int users = 0;
+	final children = <Uri, Future<CachingDownload>>{};
+	final Uri uri;
 	final Dio client;
-	final File file;
+	File file;
 	int totalBytes;
 	final int statusCode;
 	int currentBytes = 0;
-	final completer = Completer<void>();
+	final completer = Completer<File>();
 	final lock = Mutex();
 	final Map<String, String> headers;
 	final String extraCookie;
@@ -77,6 +132,7 @@ class _CachingFile extends EasyListenable {
 	String Function(String)? patchFileAsString;
 
 	_CachingFile({
+		required this.uri,
 		required this.client,
 		required this.file,
 		required this.totalBytes,
@@ -86,6 +142,16 @@ class _CachingFile extends EasyListenable {
 		this.priority,
 		this.patchFileAsString
 	});
+
+	Future<void> complete(CacheTarget? target) async {
+		if (target != null) {
+			await lock.protect(() async {
+				file = await AttachmentCache.storeDownload(target, file);
+			});
+		}
+		endRange = null;
+		completer.complete(file);
+	}
 
 	@override
 	String toString() => '_CachingFile(file: $file, statusCode: $statusCode, currentBytes: $currentBytes, totalBytes: $totalBytes, headers: $headers, extraCookie: $extraCookie priority: $priority, endRange.fromByte: ${endRange?.fromByte}, patchFileAsString: $patchFileAsString)';
@@ -103,11 +169,9 @@ extension _Normalize on _RawRange {
 
 class VideoServer {
 	static VideoServer? _server;
-	final Directory webmRoot;
-	final Directory httpRoot;
+	final Directory temporaryDirectory;
 	final Map<String, CancelToken?> _earlyTokens = {};
 	final Map<String, _CachingFile> _caches = {};
-	final Map<String, Set<_CachingFile>> _children = {};
 	HttpServer? _httpServer;
 	bool _stopped = false;
 	final bool bufferOutput;
@@ -115,13 +179,12 @@ class VideoServer {
 	final int insignificantByteThreshold;
 	final _lock = Mutex();
 
-	static void initializeStatic(Directory webmRoot, Directory httpRoot, {
+	static void initializeStatic(Directory temporaryDirectory, {
 		bool bufferOutput = true,
 		int insignificantByteThreshold = 80 << 10 // 80 KB
 	}) {
 		_server = VideoServer(
-			webmRoot: webmRoot,
-			httpRoot: httpRoot,
+			temporaryDirectory: temporaryDirectory,
 			bufferOutput: bufferOutput,
 			insignificantByteThreshold: insignificantByteThreshold
 		);
@@ -135,8 +198,7 @@ class VideoServer {
 	static VideoServer get instance => _server!;
 
 	VideoServer({
-		required this.webmRoot,
-		required this.httpRoot,
+		required this.temporaryDirectory,
 		required this.bufferOutput,
 		required this.insignificantByteThreshold
 	});
@@ -158,7 +220,10 @@ class VideoServer {
 
 	Future<void> _serveFile(HttpRequest request, File file) async {
 		final fileLength = await file.length();
-		request.response.headers.set(HttpHeaders.contentTypeHeader, lookupMimeType(file.path) ?? 'video/mp4');
+		request.response.headers.set(
+			HttpHeaders.contentTypeHeader,
+			lookupMimeType(file.path) ?? lookupMimeType(request.uri.path) ?? 'application/octet-stream'
+		);
 		request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
 		if (request.method == 'HEAD') {
 			request.response.contentLength = fileLength;
@@ -187,7 +252,7 @@ class VideoServer {
 		}
 	}
 
-	Future<void> _serveProxy(_CachingFile file, HttpRequest request, String digest, int fromByte) async {
+	Future<void> _serveProxy(_CachingFile file, HttpRequest request, int fromByte) async {
 		if (file.endRange case final existing? when fromByte >= existing.fromByte) {
 			final sublist = existing.buffer.sublist(fromByte - existing.fromByte);
 			request.response.statusCode = HttpStatus.partialContent;
@@ -200,9 +265,8 @@ class VideoServer {
 			await request.response.close();
 			return;
 		}
-		final uri = _decodeDigest(digest);
 		try {
-			final upstream = await file.client.getUri(uri, options: Options(
+			final upstream = await file.client.getUri(file.uri, options: Options(
 				headers: {
 					...file.headers,
 					HttpHeaders.rangeHeader: 'bytes=$fromByte-'
@@ -240,7 +304,10 @@ class VideoServer {
 
 	Future<void> _serveDownloadingFile(HttpRequest request, _CachingFile file) async {
 		request.response.bufferOutput = bufferOutput;
-		request.response.headers.set(HttpHeaders.contentTypeHeader, lookupMimeType(file.file.path) ?? 'video/mp4');
+		request.response.headers.set(
+			HttpHeaders.contentTypeHeader,
+			lookupMimeType(request.uri.path) ?? 'application/octet-stream'
+		);
 		request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
 		request.response.statusCode = file.statusCode;
 		if (request.method == 'HEAD') {
@@ -257,7 +324,7 @@ class VideoServer {
 		}
 		request.response.contentLength = 1 + range.inclusiveEnd - range.start;
 		await request.response.flush();
-		final handle = await file.file.open();
+		final handle = await file.lock.protect(() => file.file.open());
 		int lastBytes = 0;
 		final completer = Completer<void>();
 		final lock = Mutex();
@@ -291,9 +358,13 @@ class VideoServer {
 		file.addListener(listener);
 		listener();
 		try {
-			await Future.any([completer.future, file.completer.future]);
+			await Future.any([
+				completer.future,
+				file.completer.future,
+				request.response.done
+			]);
 		}
-		on HttpException {
+		on IOException {
 			// Something went wrong
 		}
 		finally {
@@ -306,20 +377,14 @@ class VideoServer {
 					await request.response.flush();
 					await request.response.close();
 				}
-				on HttpException {
+				on IOException {
 					// We might be closing the stream prematurely
 				}
 			});
 		}
 	}
 
-	// TODO: Maybe switch to base36?
-	// Because a lot of filesystems are case-insensitive, the odds of collision here
-	// are much higher. My estimate about 99x more likely.
-	File getFile(String digest) => httpRoot.file(base64Url.encode(md5.convert(base64Url.decode(digest)).bytes));
-	Future<File>? getFutureFile(String digest) => _caches[digest]?.completer.future.then((_) {
-		return getFile(digest);
-	});
+	File _temporaryFile(String digest) => temporaryDirectory.file(digest);
 
 	File? optimisticallyGetFile(Uri uri) {
 		final digest = _encodeDigest(uri);
@@ -329,12 +394,12 @@ class VideoServer {
 		if (_caches[digest] == null && _earlyTokens.containsKey(digest)) {
 			return null;
 		}
-		return getFile(digest);
+		return _caches[digest]?.file ?? _temporaryFile(digest);
 	}
 	Future<Uri> optimisticallyGetCachingUrl(Uri uri) async {
 		// Make sure port is assigned
 		await ensureRunning();
-		return getUri(_encodeDigest(uri));
+		return _getUri(_encodeDigest(uri), uri);
 	}
 
 	Future<void> _handleRequest(HttpRequest request) async {
@@ -352,62 +417,59 @@ class VideoServer {
 				return;
 			}
 			final rootDigest = request.uri.pathSegments[1];
+			final root = _caches[rootDigest];
+			if (root == null) {
+				request.response.statusCode = 404;
+				await request.response.close();
+				return;
+			}
 			final subpath = request.uri.pathSegments.sublist(2).join('/');
-			final String digest;
+			final _CachingFile download;
 			if (subpath.startsWith(_kRootUriName)) {
 				// This is the root file
-				digest = rootDigest;
+				download = root;
 			}
 			else {
 				// The subpath is a sibling file to the root
-				final rootUri = _decodeDigest(rootDigest);
-				final sibling = _caches[rootDigest];
-				final subUri = rootUri.resolve('./$subpath');
-				digest = _encodeDigest(subUri);
+				final subUri = root.uri.resolve('./$subpath');
 				try {
-					await runEphemerallyLocked(digest, (_) async {
-						_caches[digest] ??= await _startCaching(
-							sibling?.client ?? Settings.instance.client,
-							subUri,
-							sibling?.headers ?? {},
-							sibling?.extraCookie ?? '',
-							force: false,
-							interruptible: false,
-							priority: sibling?.priority
-						);
-					});
+					final child = await (root.children[subUri] ??= startCachingDownload(
+						client: root.client,
+						uri: subUri,
+						headers: root.headers,
+						extraCookie: root.extraCookie,
+						priority: root.priority
+					));
+					download = child._transfer;
 				}
-				on HttpException {
+				on Exception {
+					root.children.remove(subUri);
 					// Something went wrong starting the download
 					request.response.statusCode = 502;
 					await request.response.close();
 					return;
 				}
-				_children.putIfAbsent(rootDigest, () => {}).add(_caches[digest]!);
 			}
-			final file = getFile(digest);
-			final currentlyDownloading = _caches[digest];
-			if (currentlyDownloading?.patchFileAsString != null) {
+			if (download.patchFileAsString != null) {
 				// Wait for patch to apply
-				await currentlyDownloading!.completer.future;
-				await _serveFile(request, file);
+				await _serveFile(request, await download.completer.future);
 			}
-			else if (currentlyDownloading?.completer.isCompleted == false) {
+			else if (!download.completer.isCompleted) {
 				// File is still downloading
 				final range = _parseRange(request.headers);
-				if (range != null && range.start > (currentlyDownloading!.currentBytes + insignificantByteThreshold) && range.inclusiveEnd == null) {
+				if (range != null && range.start > (download.currentBytes + insignificantByteThreshold) && range.inclusiveEnd == null) {
 					// This is likely a request for the end of the file
 					// Serve it in parallel to allow playback to start
-					_serveProxy(currentlyDownloading, request, digest, range.start);
+					await _serveProxy(download, request, range.start);
 				}
 				else {
 					// Join and wait for the main download
-					_serveDownloadingFile(request, currentlyDownloading!);
+					await _serveDownloadingFile(request, download);
 				}
 			}
-			else if (await file.exists()) {
+			else if (await download.file.exists()) {
 				// File exists, just stream it
-				await _serveFile(request, file);
+				await _serveFile(request, download.file);
 			}
 			else {
 				// Unrecognized digest
@@ -416,8 +478,8 @@ class VideoServer {
 			}
 		}
 		else {
-			final file = File('${webmRoot.path}${Uri.decodeFull(request.uri.path)}');
-			if (!await file.exists() || !file.parent.path.startsWith(webmRoot.path)) {
+			final file = File('${temporaryDirectory.path}${Uri.decodeFull(request.uri.path)}');
+			if (!await file.exists() || !file.parent.path.startsWith(temporaryDirectory.path)) {
 				request.response.statusCode = 404;
 				await request.response.close();
 				return;
@@ -426,25 +488,24 @@ class VideoServer {
 		}
 	}
 
-	static String _encodeDigest(Uri uri) {
-		return base64Url.encode(utf8.encode(uri.toString()));
-	}
-
-	static Uri _decodeDigest(String digest) {
-		return Uri.parse(utf8.decode(base64Url.decode(digest)));
+	static String _encodeDigest(Uri uri, [CacheTarget? target]) {
+		final identity = target == null ? uri.toString() : '${target.threadKey}/${target.filename}';
+		// This is also a filename, so use hex for case-insensitive filesystems.
+		return md5.convert(utf8.encode(identity)).toString();
 	}
 
 	Future<_CachingFile> _startCaching(Dio client, Uri uri, Map<String, String> headers, String extraCookie, {
+		CacheTarget? target,
 		required bool force,
 		required bool interruptible,
 		RequestPriority? priority,
 		String Function(String)? patchFileAsString
 	}) async {
-		final digest = _encodeDigest(uri);
-		final file = getFile(digest);
+		final digest = _encodeDigest(uri, target);
+		final file = _temporaryFile(digest);
 		final stat = await file.stat();
 		_CachingFile? cachingFile0;
-		CancelToken? interruptibleToken = interruptible ? CancelToken() : null;
+		final interruptibleToken = interruptible ? CancelToken() : null;
 		_earlyTokens[digest] = interruptibleToken;
 		try {
 			if (stat.type == FileSystemEntityType.file) {
@@ -459,7 +520,8 @@ class VideoServer {
 				if ((headResponse.statusCode ?? 500) >= 400) {
 					throw HTTPStatusException.fromResponse(headResponse);
 				}
-				cachingFile0= _CachingFile(
+				cachingFile0 = _CachingFile(
+					uri: uri,
 					client: client,
 					file: file,
 					totalBytes: headResponse.headers.value(Headers.contentLengthHeader)?.tryParseInt ?? -1,
@@ -472,7 +534,7 @@ class VideoServer {
 				if (!force && stat.size == cachingFile0.totalBytes && !uri.path.endsWith('m3u8')) {
 					// File is already downloaded and filesize matches
 					cachingFile0.currentBytes = cachingFile0.totalBytes;
-					cachingFile0.completer.complete();
+					await cachingFile0.complete(target);
 					return cachingFile0;
 				}
 				if (interruptible && !force && !uri.path.endsWith('m3u8')) {
@@ -500,6 +562,10 @@ class VideoServer {
 				validateStatus: (x) => true
 			);
 			Response response = await client.getUri(uri, options: options, cancelToken: interruptibleToken);
+			if (response.statusCode == HttpStatus.ok && options.headers?.containsKey(HttpHeaders.rangeHeader) == true) {
+				// The origin ignored the range and sent the entire file.
+				cachingFile0 = null;
+			}
 			if (response.statusCode == HttpStatus.requestedRangeNotSatisfiable && (options.headers?.containsKey(HttpHeaders.rangeHeader) ?? false)) {
 				(response.data as ResponseBody).stream.drain(); // throw it away
 				// Catbox will return contentLength: 0 for HEAD, but we can get real length here
@@ -508,7 +574,7 @@ class VideoServer {
 					// File is already downloaded and filesize matches
 					cachingFile0.totalBytes = stat.size; // totalBytes was probably zero, correct it
 					cachingFile0.currentBytes = cachingFile0.totalBytes;
-					cachingFile0.completer.complete();
+					await cachingFile0.complete(target);
 					return cachingFile0;
 				}
 				// Try again without initialRange, discarding current data, server doesn't support it
@@ -523,6 +589,7 @@ class VideoServer {
 			}
 			final totalBytes = response.headers.value(Headers.contentLengthHeader)?.tryParseInt ?? -1;
 			final cachingFile = cachingFile0 ?? _CachingFile(
+				uri: uri,
 				client: client,
 				file: file,
 				totalBytes: totalBytes,
@@ -583,18 +650,21 @@ class VideoServer {
 							Future.error(e, st); // Crashlytics
 						}
 					}
-					cachingFile.completer.complete();
+					await cachingFile.complete(target);
 				}
 				catch (e, st) {
-					handle.close(); // Don't await
 					cachingFile._cancelToken = null;
-					cachingFile.completer.completeError(e, st);
-					if (!(cachingFile._interrupted && e is HttpException)) {
-						print('Deleting file');
-						await file.delete();
+					try {
+						await handle.close();
+						if (!cachingFile._interrupted) {
+							await file.delete();
+						}
 					}
-					else {
-						print('Not deleting file');
+					on PathNotFoundException {
+						// Already purged.
+					}
+					finally {
+						cachingFile.completer.completeError(e, st);
 					}
 				}
 			}();
@@ -610,7 +680,8 @@ class VideoServer {
 		}
 	}
 
-	Future<String> startCachingDownload({
+	Future<CachingDownload> startCachingDownload({
+		CacheTarget? target,
 		Dio? client,
 		RequestPriority? priority,
 		required Uri uri,
@@ -623,137 +694,85 @@ class VideoServer {
 		String Function(String)? patchFileAsString
 	}) async {
 		await ensureRunning();
-		final digest = _encodeDigest(uri);
-		final existing = _caches[digest]?.completer.isCompleted;
-		await runEphemerallyLocked(digest, (_) async {
-			if (existing == null || (existing == true && (force || !getFile(digest).existsSync()))) {
-				_caches[digest]?.dispose();
-				final cachingFile = await _startCaching(
-					client ?? Settings.instance.client,
-					uri,
-					headers,
-					extraCookie,
-					force: force,
-					interruptible: interruptible,
-					priority: priority,
-					patchFileAsString: patchFileAsString
-				);
-				void listener() {
-					onProgressChanged?.call(cachingFile.currentBytes, cachingFile.totalBytes);
+		final digest = _encodeDigest(uri, target);
+		return runEphemerallyLocked(digest, (_) async {
+			if (_caches[digest] case final previous? when previous._interrupted) {
+				try {
+					await previous.completer.future;
 				}
-				cachingFile.addListener(listener);
-				_caches[digest] = cachingFile;
-				() async {
-					try {
-						await cachingFile.completer.future;
-						onCached?.call(cachingFile.file);
-					}
-					on HttpException {
-						// Something went wrong
-					}
-					finally {
-						cachingFile.removeListener(listener);
-					}
-				}();
-			}
-			else {
-				final cachingFile = _caches[digest];
-				if (cachingFile != null) {
-					void listener() {
-						onProgressChanged?.call(cachingFile.currentBytes, cachingFile.totalBytes);
-					}
-					cachingFile.addListener(listener);
-					() async {
-						try {
-							await cachingFile.completer.future;
-							onCached?.call(cachingFile.file);
-						}
-						on HttpException {
-							// Something went wrong
-						}
-						finally {
-							cachingFile.removeListener(listener);
-						}
-					}();
+				catch (_) {
+					// Resume from the bytes that were written.
 				}
+				_caches.remove(digest)?.dispose();
 			}
+			final existing = _caches[digest];
+			if (existing != null && existing.completer.isCompleted && (force || !existing.file.existsSync())) {
+				_caches.remove(digest)?.dispose();
+			}
+			final cachingFile = _caches[digest] ??= await _startCaching(
+				client ?? Settings.instance.client, uri, headers, extraCookie,
+				target: target, force: force, interruptible: interruptible, priority: priority,
+				patchFileAsString: patchFileAsString
+			);
+			final download = CachingDownload._(this, digest, cachingFile);
+			if (onProgressChanged == null && onCached == null) {
+				// HTTP-only consumers may never await the file.
+				download.complete.ignore();
+				return download;
+			}
+			void listener() {
+				onProgressChanged?.call(cachingFile.currentBytes, cachingFile.totalBytes);
+			}
+			cachingFile.addListener(listener);
+			unawaited(() async {
+				try {
+					final file = await cachingFile.completer.future;
+					onCached?.call(file);
+				}
+				on HttpException {
+					// Something went wrong
+				}
+				on DioError catch (e) {
+					if (!CancelToken.isCancel(e)) {
+						rethrow;
+					}
+				}
+				finally {
+					cachingFile.removeListener(listener);
+				}
+			}());
+			return download;
 		});
-		return digest;
 	}
 
-	Future<File> cachingDownload({
-		required Dio client,
-		required Uri uri,
-		required Map<String, String> headers,
-		void Function(int currentBytes, int totalBytes)? onProgressChanged,
-		bool force = false,
-		bool interruptible = false
-	}) async {
-		final digest = await startCachingDownload(
-			client: client,
-			uri: uri,
-			headers: headers,
-			onProgressChanged: onProgressChanged,
-			force: force,
-			interruptible: interruptible
-		);
-		await _caches[digest]?.completer.future;
-		return getFile(digest);
-	}
-
-	Future<void> interruptEarlyDownloadFromUri(Uri? uri) async {
+	Future<void> interruptEarlyDownloadFromUri(Uri? uri, {CacheTarget? target}) async {
 		if (uri == null) {
 			return;
 		}
-		_earlyTokens[_encodeDigest(uri)]?.cancel();
+		_earlyTokens[_encodeDigest(uri, target)]?.cancel();
 	}
 
-	Future<void> interruptOngoingDownloadFromUri(Uri url) async {
-		final digest = _encodeDigest(url);
-		interruptEarlyDownloadFromUri(url);
+	Future<void> interruptOngoingDownloadFromUri(Uri url, {CacheTarget? target}) async {
+		final digest = _encodeDigest(url, target);
+		_earlyTokens[digest]?.cancel();
 		final cachingFile = _caches[digest];
-		if (cachingFile == null) {
-			_earlyTokens[digest]?.cancel();
-			return;
-		}
-		if (cachingFile._cancelToken == null) {
+		if (cachingFile == null || cachingFile._cancelToken == null || cachingFile.users > 1) {
 			// Not interruptible
 			return;
 		}
-		if ((cachingFile.totalBytes - cachingFile.currentBytes) < insignificantByteThreshold) {
+		if (cachingFile.totalBytes - cachingFile.currentBytes < insignificantByteThreshold) {
 			// Just let it finish
 			return;
 		}
 		cachingFile._interrupted = true;
 		cachingFile._cancelToken?.cancel();
-		_caches.remove(digest);
-	}
-
-	Future<void> cleanupCachedDownloadTree(String digest) async {
-		for (final item in [
-			_caches.remove(digest),
-			..._children.remove(digest) ?? <_CachingFile>[]
-		]) {
-			if (item != null) {
-				try {
-					await item.file.delete();
-				}
-				on PathNotFoundException {
-					print('Unable to delete ${item.file}');
-				}
-			}
-		}
-	}
-
-	Future<void> cleanupCachedDownloadTreeFromUri(Uri uri) async {
-		await cleanupCachedDownloadTree(_encodeDigest(uri));
 	}
 
 	static const _kRootUriName = '__chanceroot';
 
-	Uri getUri(String digest) {
-		final extensionParts = _decodeDigest(digest).pathSegments.tryLast?.split('.');
-		return Uri.http('${InternetAddress.loopbackIPv4.address}:$port', '/digest/$digest/$_kRootUriName${(extensionParts?.isEmpty ?? true) ? '' : '.${extensionParts?.last}'}');
+	Uri _getUri(String digest, Uri uri) {
+		final ext = FileExtension.getExtensionWithDot(uri.path) ?? '';
+		return Uri.http('${InternetAddress.loopbackIPv4.address}:$port', '/digest/$digest/$_kRootUriName$ext');
 	}
 
 	Future<void> ensureRunning() => _lock.protect(() async {
@@ -785,24 +804,47 @@ class VideoServer {
 
 	void dispose() {
 		_stopped = true;
+		for (final file in _caches.values) {
+			file.dispose();
+		}
 		_httpServer?.close();
 		_httpServer = null;
 	}
 }
 
 class StreamingMP4Conversion {
+	static bool _useWebm(Attachment a) => a.soundSource != null &&
+		(a.type == AttachmentType.image || a.type == AttachmentType.webm);
+
+	static CacheTarget? target(String? imageboardKey, Attachment attachment) {
+		if (attachment.type.isNonMedia) {
+			return null;
+		}
+		// Reddit HLS playlists are also marked as MP4.
+		final isPlaylist = attachment.type.usesVideoPlayer && Uri.tryParse(attachment.url)?.path.endsWith('.m3u8') == true;
+		if (attachment.type != AttachmentType.webm && attachment.soundSource == null && !isPlaylist) {
+			return null;
+		}
+		return AttachmentCache.target(
+			imageboardKey,
+			attachment,
+			_useWebm(attachment) ? AttachmentRepresentation.convertedWebm : AttachmentRepresentation.convertedMp4
+		);
+	}
+
 	final Dio client;
 	final Uri inputFile;
 	final Map<String, String> headers;
 	final String extraCookie;
 	final bool deduplicateCookie;
-	final (Uri, Map<String, String>, String)? soundSource;
+	final SoundSource? soundSource;
 
-	MediaConversion? _streamingConversion;
+	MediaConversion? _conversion;
 	MediaConversion? _joinedConversion;
-	MediaConversion? _directConversion;
-	final _joinedCompleter = Completer<File>();
-	String? _cachingServerDigest;
+	CachingDownload? _playlistDownload;
+	Directory? _conversionDirectory;
+	Future<File>? _convertedFile;
+	bool _disposed = false;
 
 	StreamingMP4Conversion(this.client, this.inputFile, {
 		required this.headers,
@@ -810,20 +852,6 @@ class StreamingMP4Conversion {
 		required this.deduplicateCookie,
 		this.soundSource
 	});
-
-	ValueNotifier<double?> _handleJoining(Uri hlsUri) {
-		final joinedConversion = _joinedConversion = MediaConversion.toMp4(hlsUri, copyStreams: true);
-		() async {
-			final joined = await joinedConversion.start();
-			final expected = MediaConversion.toMp4(inputFile, headers: headers, extraCookie: extraCookie, soundSource: soundSource).getDestination();
-			await expected.parent.create(recursive: true);
-			await joined.file.rename(expected.path);
-			_joinedCompleter.complete(expected);
-		}().catchError((Object e, StackTrace st) {
-			_joinedCompleter.completeError(e, st);
-		});
-		return joinedConversion.progress;
-	}
 
 	Future<bool> _areThereTwoTSFiles(Directory parent) async {
 		return await parent.list().where((c) => c.path.endsWith('.ts')).length > 2;
@@ -841,17 +869,47 @@ class StreamingMP4Conversion {
 		}
 	}
 
-	Future<StreamingMP4ConversionResult> start({bool force = false}) async {
+	Future<StreamingMP4ConversionResult> start(Attachment attachment, {
+		CacheTarget? target,
+		MediaScan? inputScan,
+		bool force = false
+	}) async {
+		Future<File> cacheConversionResult(MediaConversionResult result) async {
+			if (_disposed || target == null || !AttachmentCache.initialized) {
+				return result.file;
+			}
+			return AttachmentCache.storeDownload(target, result.file);
+		}
+
+		final directory = await VideoServer.instance.temporaryDirectory.createTemp();
+		if (_disposed) {
+			await directory.delete(recursive: true);
+			throw const MediaConversionCancelledException();
+		}
+		_conversionDirectory = directory;
 		final inputExtension = inputFile.path.afterLast('.').toLowerCase();
-		if (inputExtension == 'gif' && soundSource != null) {
+		final convertToWebm = soundSource != null && _useWebm(attachment);
+		if (convertToWebm && (attachment.isGif || inputExtension == 'gif')) {
 			// Two stages, to avoid network + performance hit of ffmpeg looping unconvered input gif
-			final conversion1 = _streamingConversion = MediaConversion.toWebm(inputFile, headers: headers, extraCookie: extraCookie, stripAudio: false, targetBitrate: 400000);
-			final conversion2 = _joinedConversion = MediaConversion.toWebm(conversion1.getDestination().uri, soundSource: soundSource, stripAudio: false, copyStreams: true);
+			final conversion1 = _conversion = MediaConversion.toWebm(
+				inputFile,
+				headers: headers,
+				extraCookie: extraCookie,
+				stripAudio: false,
+				targetBitrate: 400000
+			)..outputFile = directory.file('video.webm');
+			final conversion2 = _joinedConversion = MediaConversion.toWebm(
+				conversion1.getDestination().uri,
+				soundSource: soundSource,
+				stripAudio: false,
+				copyStreams: true
+			)..outputFile = directory.file('combined.webm');
 			return StreamingMP4ConvertingFile(
-				mp4File: conversion1.start().then((r) async {
-					final file = (await conversion2.start()).file;
-					_joinedCompleter.complete(file); // To allow cleanup in _waitAndCleanup
-					return file;
+				mp4File: _convertedFile = conversion1.start().then((r) async {
+					if (_disposed) {
+						throw const MediaConversionCancelledException();
+					}
+					return cacheConversionResult(await conversion2.start());
 				}),
 				hasAudio: true,
 				progress: CombiningValueListenable(
@@ -865,50 +923,71 @@ class StreamingMP4Conversion {
 				)
 			);
 		}
-		else if (['jpg', 'jpeg', 'png', 'webm'].contains(inputExtension) && (soundSource != null || Platform.isAndroid)) {
-			final scan = await MediaScan.scan(inputFile, headers: headers, extraCookie: extraCookie, deduplicateCookie: deduplicateCookie);
-			final conversion = _directConversion = MediaConversion.toWebm(inputFile, headers: headers, extraCookie: extraCookie, deduplicateCookie: deduplicateCookie, soundSource: soundSource, stripAudio: false, copyStreams: soundSource != null && inputExtension == 'webm');
+		else if (convertToWebm) {
+			final conversion = _conversion = MediaConversion.toWebm(
+				inputFile,
+				headers: headers,
+				extraCookie: extraCookie,
+				deduplicateCookie: deduplicateCookie,
+				soundSource: soundSource,
+				stripAudio: false,
+				copyStreams: inputExtension == 'webm'
+			)..outputFile = directory.file('video.webm');
 			return StreamingMP4ConvertingFile(
-				mp4File: conversion.start().then((r) => r.file),
-				hasAudio: scan.hasAudio || soundSource != null,
+				mp4File: _convertedFile = conversion.start().then(cacheConversionResult),
+				hasAudio: true,
 				progress: conversion.progress
 			);
 		}
-		final mp4Conversion = MediaConversion.toMp4(inputFile, headers: headers, extraCookie: extraCookie, deduplicateCookie: deduplicateCookie, soundSource: soundSource);
-		final existingResult = await mp4Conversion.getDestinationIfSatisfiesConstraints();
-		if (existingResult != null) {
-			return StreamingMP4ConvertedFile(existingResult.file, existingResult.hasAudio);
-		}
+		MediaConversion convertPlaylistToMp4(Uri playlist) => _joinedConversion = MediaConversion.toMp4(playlist, copyStreams: true)
+			..outputFile = directory.file('video.mp4');
+
 		if (inputExtension == 'm3u8' && soundSource == null) {
-			await VideoServer.instance.ensureRunning();
-			final digest = _cachingServerDigest = await VideoServer.instance.startCachingDownload(
+			final download = await VideoServer.instance.startCachingDownload(
 				client: client,
 				uri: inputFile,
 				headers: headers,
 				force: force,
 				patchFileAsString: trimM3u8
 			);
-			final bouncedUri = VideoServer.instance.getUri(digest);
-			final joinProgress = _handleJoining(bouncedUri);
+			if (_disposed) {
+				await download.dispose();
+				throw const MediaConversionCancelledException();
+			}
+			_playlistDownload = download;
+			final bouncedUri = download.url;
+			final conversion = convertPlaylistToMp4(bouncedUri);
 			return StreamingMP4ConversionStream(
 				hlsStream: bouncedUri,
-				mp4File: _joinedCompleter.future,
-				progress: joinProgress,
+				mp4File: _convertedFile = conversion.start().then(cacheConversionResult),
+				progress: conversion.progress,
 				hasAudio: true, // assumption
 			);
 		}
-		final streamingConversion = _streamingConversion = MediaConversion.toHLS(
+		final playlist = directory.file('stream.m3u8');
+		final streamingConversion = _conversion = MediaConversion.toHLS(
 			inputFile,
 			headers: headers,
 			extraCookie: extraCookie,
 			deduplicateCookie: deduplicateCookie,
 			soundSource: soundSource,
 			copyStreams: inputExtension == 'm3u8' || (soundSource != null && inputExtension == 'mp4')
-		);
+		)
+			..cachedScan = inputScan
+			..outputFile = playlist;
 		final streamingConversionFuture = streamingConversion.start();
-		streamingConversionFuture.then((result) => _handleJoining(result.file.uri));
-		await Future.any([_waitForTwoTSFiles(streamingConversion.getDestination().parent), streamingConversionFuture]);
-		if (await _areThereTwoTSFiles(streamingConversion.getDestination().parent)) {
+		final convertedFile = _convertedFile = streamingConversionFuture.then((result) {
+			if (_disposed) {
+				throw const MediaConversionCancelledException();
+			}
+			return convertPlaylistToMp4(result.file.uri).start();
+		}).then(cacheConversionResult);
+		convertedFile.ignore();
+		await Future.any([
+			_waitForTwoTSFiles(directory),
+			streamingConversionFuture
+		]);
+		if (await _areThereTwoTSFiles(directory)) {
 			await Future.delayed(const Duration(milliseconds: 50));
 			await VideoServer.instance.ensureRunning();
 			return StreamingMP4ConversionStream(
@@ -916,41 +995,46 @@ class StreamingMP4Conversion {
 					scheme: 'http',
 					host: 'localhost',
 					port: VideoServer.instance.port,
-					path: streamingConversion.getDestination().path.replaceFirst('${Persistence.webmCacheDirectory.path}/', '')
+					pathSegments: [directory.basename, playlist.basename]
 				),
 				progress: streamingConversion.progress,
-				mp4File: _joinedCompleter.future,
+				mp4File: convertedFile,
 				hasAudio: soundSource != null || (streamingConversion.cachedScan?.hasAudio ?? false)
 			);
 		}
 		else {
 			// Better to just wait and return the mp4
-			final file = await _joinedCompleter.future;
+			final file = await convertedFile;
 			return StreamingMP4ConvertedFile(file, soundSource != null || (streamingConversion.cachedScan?.hasAudio ?? false));
 		}
 	}
 
-	Future<void> _waitAndCleanup() async {
-		await _joinedCompleter.future;
-		FileSystemEntity? tmp = _streamingConversion?.getDestination();
-		if (_streamingConversion?.requiresSubdirectory ?? false) {
-			tmp = tmp?.parent;
+	Future<void> dispose() async {
+		if (_disposed) {
+			return;
 		}
-		if (tmp != null) {
-			tmp.delete(recursive: true);
+		_disposed = true;
+		try {
+			await Future.wait([
+				for (final conversion in [_conversion, _joinedConversion])
+					if (conversion != null)
+						conversion.cancel()
+			]);
+			await _convertedFile;
 		}
-		if (_cachingServerDigest != null) {
-			await VideoServer.instance.cleanupCachedDownloadTree(_cachingServerDigest!);
+		catch (_) {
+			// The conversion was cancelled or failed.
 		}
-	}
-
-	void cancelIfActive() {
-		_streamingConversion?.cancel();
-		_directConversion?.cancel();
-		_joinedConversion?.cancel();
-	}
-
-	void dispose() {
-		_waitAndCleanup();
+		finally {
+			await _playlistDownload?.dispose();
+			if (_conversionDirectory case final directory?) {
+				try {
+					await directory.delete(recursive: true);
+				}
+				on PathNotFoundException {
+					// Already removed.
+				}
+			}
+		}
 	}
 }

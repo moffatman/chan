@@ -19,6 +19,7 @@ import 'package:chan/pages/tabs.dart';
 import 'package:chan/pages/thread.dart';
 import 'package:chan/services/android.dart';
 import 'package:chan/services/apple.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/bad_certificate.dart';
 import 'package:chan/services/default_user_agent.dart';
 import 'package:chan/services/filtering.dart';
@@ -26,7 +27,6 @@ import 'package:chan/services/global_pointer_tracker.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/installed_fonts.dart';
 import 'package:chan/services/json_cache.dart';
-import 'package:chan/services/media.dart';
 import 'package:chan/services/network_image_provider.dart';
 import 'package:chan/services/network_logging.dart';
 import 'package:chan/services/notifications.dart';
@@ -127,7 +127,7 @@ Future<void> innerMain() async {
 		final tlsTask = Task('tls', initializeTls, [initializeDefaultUserAgentTask, persistenceTask]);
 		final networkLoggingTask = Task('networkLogging', LoggingInterceptor.instance.initialize, [directoriesTask]);
 		final videoServerTask = Task('videoServer', () async {
-			VideoServer.initializeStatic(Persistence.webmCacheDirectory, Persistence.httpCacheDirectory);
+			VideoServer.initializeStatic(await Persistence.createTemporaryDirectory());
 		}, [directoriesTask]);
 		final notificationsTask = Task('notifications', Notifications.initializeStatic, [persistenceTask, networkLoggingTask, tlsTask, firebaseTask]);
 		final updateDynamicColorsTask = Task('updateDynamicColors', updateDynamicColors, [persistenceTask]);
@@ -142,7 +142,7 @@ Future<void> innerMain() async {
 			// Depends on Settings.instance
 			persistenceTask
 		]);
-		final mediaScanTask = Task('mediaScan', MediaScan.initializeStatic, [hiveTask]);
+		final attachmentCacheTask = Task('attachmentCache', Persistence.initializeAttachmentCache, [persistenceTask, videoServerTask]);
 		await executeTaskGraph([
 			initializeIsDevelopmentBuildTask,
 			initializeIsOnMacTask,
@@ -160,7 +160,7 @@ Future<void> innerMain() async {
 			initializeNativeTranslationTask,
 			mediaKitTask,
 			jsonCacheTask,
-			mediaScanTask,
+			attachmentCacheTask,
 			tlsTask,
 			if (kDebugMode)
 				resetAdditionalSafeAreaInsetsTask
@@ -1842,6 +1842,7 @@ class _ChanHomePageState extends State<ChanHomePage> {
 	static const _bottomBarHeight = 50.0;
 	bool _skipSidebarTabSwipe = false;
 	late final ChanTabs _tabs;
+	late final StreamSubscription<PreloadError> _preloadErrors;
 	late final _tabListChanges = Listenable.merge([_tabs.activeBrowserTab, _tabs._tabController]);
 	final _keys = <int, GlobalKey>{};
 	late final ValueNotifier<bool> _showTabPopup;
@@ -1920,6 +1921,25 @@ class _ChanHomePageState extends State<ChanHomePage> {
 		super.initState();
 		_tabs = ChanTabs._(this);
 		_tabs.addListener(_tabsListener);
+		_preloadErrors = AttachmentCache.preloadErrors.listen((event) {
+			if (!mounted) {
+				return;
+			}
+			final threadState = event.state;
+			if (!threadState.keepMediaOffline && _tabs.currentForegroundThread != threadState.imageboard?.scope(threadState.identifier)) {
+				return;
+			}
+			showToast(
+				context: context,
+				message: [
+					if (event.firstError case final error?)
+						'${describeCount(event.failures, 'error')} caching media: ${error.toStringDio()}',
+					if (event.skipped > 0)
+						'Skipped caching ${describeCount(event.skipped, 'file')} (${threadState.thread?.archiveName ?? 'archive'} has rate limits)'
+				].join('\n'),
+				icon: event.failures > 0 ? CupertinoIcons.exclamationmark_triangle : CupertinoIcons.exclamationmark_circle
+			);
+		});
 		_showTabPopup = ValueNotifier(false)
 			..addListener(() {
 				Persistence.settings.showTabPopup = _showTabPopup.value;
@@ -3149,7 +3169,8 @@ class _ChanHomePageState extends State<ChanHomePage> {
 						if (datum.dropFile != null) {
 							if (datum.dropFile!.path.startsWith(Persistence.documentsDirectory.path)) {
 								// The file has been placed in our Documents dir, this isn't appropriate for temporary storage
-								paths.add((await datum.dropFile!.rename('${Persistence.temporaryDirectory.path}/${datum.dropFile!.basename}')).path);
+								final dir = await Persistence.createInboxDirectory();
+								paths.add((await datum.dropFile!.rename(dir.child(datum.dropFile!.basename))).path);
 							}
 							else {
 								paths.add(datum.dropFile!.path);
@@ -3192,6 +3213,7 @@ class _ChanHomePageState extends State<ChanHomePage> {
 	void dispose() {
 		super.dispose();
 		_tabs.removeListener(_tabsListener);
+		_preloadErrors.cancel();
 		_visibleTabPopup.removeListener(_setAdditionalSafeAreaInsets);
 		_tabs._scrollTracker.slowScrollDirection.removeListener(_onSlowScrollDirectionChange);
 		_tabs.dispose();

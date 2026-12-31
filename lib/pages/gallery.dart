@@ -472,11 +472,11 @@ class _GalleryPageState extends State<GalleryPage> {
 				});
 				if (index > 0) {
 					final previousAttachment = widget.attachments[index - 1];
-					_getController(previousAttachment).preloadFullAttachment();
+					_getController(previousAttachment).preloadFullAttachment(decodeImage: true);
 				}
 				if (index < (widget.attachments.length - 1)) {
 					final nextAttachment = widget.attachments[index + 1];
-					_getController(nextAttachment).preloadFullAttachment();
+					_getController(nextAttachment).preloadFullAttachment(decodeImage: true);
 				}
 			}
 			for (final c in _controllers.entries) {

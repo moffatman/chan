@@ -32,7 +32,6 @@ import 'package:chan/pages/gallery.dart';
 import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/attachment_thumbnail.dart';
-import 'package:chan/widgets/attachment_viewer.dart';
 import 'package:chan/widgets/default_gesture_detector.dart';
 import 'package:chan/widgets/imageboard_icon.dart';
 import 'package:chan/widgets/imageboard_scope.dart';
@@ -131,14 +130,6 @@ extension _DisableUpdates on PersistentThreadState {
 	bool get disableUpdates => (thread?.isDeleted ?? false) || (thread?.isArchived ?? false) || (thread?.isLocked ?? false);
 }
 
-enum _AttachmentCachingStatus {
-	uncached,
-	cached,
-	willNotAutoCache,
-	uncacheable;
-	bool get isCached => this == cached;
-}
-
 class ThreadPage extends StatefulWidget {
 	final ThreadIdentifier thread;
 	final int? initialPostId;
@@ -210,8 +201,7 @@ class ThreadPageState extends State<ThreadPage> {
 	int? _firstSeenIndex;
 	int? _lastSeenIndex;
 	bool _showingWatchMenu = false;
-	final Map<Attachment, _AttachmentCachingStatus> _cached = {};
-	final List<Attachment> _cachingQueue = [];
+	late ThreadPreload _threadPreload;
 	final _indicatorKey = GlobalKey<_ThreadPositionIndicatorState>();
 	(ThreadIdentifier, String)? _suggestedNewGeneral;
 	ThreadIdentifier? _rejectedNewGeneralSuggestion;
@@ -219,7 +209,6 @@ class ThreadPageState extends State<ThreadPage> {
 	int? _glowingPostId;
 	final _scrollLock = Mutex();
 	final _threadStateListenableUpdateMutex = Mutex();
-	late final StreamSubscription<(Attachment, Object)> _cacheSubscription;
 	(Object, StackTrace)? _ensureAllTranslatedError;
 	final Set<int> _hotPostIds = {};
 	// null: live; empty: any archive; otherwise: preferred archive.
@@ -634,93 +623,9 @@ class ThreadPageState extends State<ThreadPage> {
 		}
 	}
 
-	Future<void> _checkAttachmentCache((Post, Attachment) item) async {
-		final (post, attachment) = item;
-		if (_cached[attachment] == _AttachmentCachingStatus.cached) return;
-		if (attachment.type == AttachmentType.pdf || attachment.type == AttachmentType.url) {
-			_cached[attachment] = _AttachmentCachingStatus.uncacheable;
-			return;
-		}
-		if (post.isDeleted) {
-			_cached[attachment] = _AttachmentCachingStatus.willNotAutoCache;
-			return;
-		}
-		_cached[attachment] = switch (await (await AttachmentCache.optimisticallyFindFile(attachment))?.exists()) {
-			true => _AttachmentCachingStatus.cached,
-			null || false => _cached[attachment] ?? _AttachmentCachingStatus.uncached
-		};
-	}
-
-	Future<void> _updateCached({required bool onscreenOnly}) async {
-		final attachments = (onscreenOnly ? _listController.visibleItems : _listController.items).expand((p) => p.item.attachments.map((a) => (p.item, a))).toSet();
-		await Future.wait(attachments.map(_checkAttachmentCache));
-	}
-
-	Future<void> _cacheAttachments({required bool automatic}) async {
-		final settings = Settings.instance;
-		await _updateCached(onscreenOnly: false);
-		if (!mounted) {
-			return;
-		}
-		_cachingQueue.clear();
-		_cachingQueue.addAll(_cached.entries.where((e) => e.value == _AttachmentCachingStatus.uncached).map((e) => e.key));
-		int newlyRateLimited = 0;
-		while (_cachingQueue.isNotEmpty) {
-			if (!mounted) {
-				break;
-			}
-			if (automatic && !settings.autoCacheAttachments) {
-				_cachingQueue.clear();
-				showToast(
-					context: context,
-					icon: Icons.cell_tower,
-					message: 'Stopping preload'
-				);
-				_indicatorKey.currentState?.setState(() {});
-				break;
-			}
-			final attachment = _cachingQueue.removeAt(0);
-			if (attachment.isRateLimited) {
-				// Shouldn't preload as it will probably ban us from the server for too many requests
-				newlyRateLimited++;
-				_cached[attachment] = _AttachmentCachingStatus.willNotAutoCache;
-				continue;
-			}
-			final controller = AttachmentViewerController(
-				context: context,
-				attachment: attachment,
-				imageboard: context.read<Imageboard>()
-			);
-			try {
-				await controller.preloadFullAttachment();
-			}
-			catch (e) {
-				_checkForeground();
-				if (mounted && _foreground) {
-					showToast(
-						context: context,
-						message: 'Error getting attachment: ${e.toStringDio()}',
-						icon: CupertinoIcons.exclamationmark_triangle
-					);
-				}
-			}
-			_cached[attachment] = _AttachmentCachingStatus.cached;
-			_indicatorKey.currentState?.setState(() {});
-		}
-		final count = automatic ? newlyRateLimited : _cached.values.countOf(_AttachmentCachingStatus.willNotAutoCache);
-		if (mounted && count > 0) {
-			showToast(
-				context: context,
-				message: 'Skipped caching ${describeCount(count, 'file')} (${persistentState.thread?.archiveName ?? 'archive'} has rate limits)',
-				icon: CupertinoIcons.exclamationmark_circle
-			);
-		}
-	}
-
-	void _onAttachmentCache((Attachment, Object) obj) {
-		final post = persistentState.thread?.posts_.tryFirstWhere((p) => p.attachments.contains(obj.$1));
-		if (post != null) {
-			_checkAttachmentCache((post, obj.$1));
+	void _maybePreloadAttachments() {
+		if (mounted && (Settings.instance.autoCacheAttachments || persistentState.keepMediaOffline)) {
+			_threadPreload.preload(automatic: true);
 		}
 	}
 
@@ -743,8 +648,12 @@ class ThreadPageState extends State<ThreadPage> {
 		}
 	}
 
-	Future<void> _maybeInitialAutoTranslate(Thread? thread) async {
-		if (thread != null && persistentState.autoTranslate && persistentState.identifier == thread.identifier) {
+	void _onInitialThread(Thread? thread) {
+		if (!mounted || thread == null || persistentState.identifier != thread.identifier) {
+			return;
+		}
+		_maybePreloadAttachments();
+		if (persistentState.autoTranslate) {
 			_ensureAllTranslated(thread.postsToShow.toList(), interactive: false);
 		}
 	}
@@ -755,9 +664,10 @@ class ThreadPageState extends State<ThreadPage> {
 		_glowingPostsAnimation = EasyListenable();
 		_listController = RefreshableListController();
 		persistentState = context.read<Persistence>().getThreadState(widget.thread, updateOpenedTime: true);
+		_threadPreload = AttachmentCache.acquirePreload(persistentState);
 		_lastPersistentThreadStateSnapshot = _PersistentThreadStateSnapshot.of(persistentState);
 		if (persistentState.thread case final thread?) {
-			Future.microtask(() => _maybeInitialAutoTranslate(thread));
+			Future.microtask(() => _onInitialThread(thread));
 		}
 		else {
 			final stateToLoad = persistentState;
@@ -765,7 +675,7 @@ class ThreadPageState extends State<ThreadPage> {
 				if (!mounted || persistentState != stateToLoad) return;
 				_archiveToLoad ??= thread?.archiveName;
 				_onThreadStateListenableUpdate();
-				_maybeInitialAutoTranslate(thread);
+				_onInitialThread(thread);
 			});
 		}
 		_archiveToLoad = widget.initiallyForceArchive ?? context.read<PersistentBrowserTab?>()?.initiallyForceArchive[widget.thread] ?? persistentState.thread?.archiveName;
@@ -865,13 +775,6 @@ class ThreadPageState extends State<ThreadPage> {
 			_scrollIfWarranted();
 		}
 		_searching |= widget.initialSearch?.isNotEmpty ?? false;
-		if (Settings.instance.autoCacheAttachments) {
-			_waitForProperListBuild().then((_) => _cacheAttachments(automatic: true));
-		}
-		else {
-			_waitForProperListBuild().then((_) => _updateCached(onscreenOnly: false));
-		}
-		_cacheSubscription = AttachmentCache.stream.listen(_onAttachmentCache);
 		_updateHighlightedPosts(restoring: true);
 		if (persistentState.disableUpdates) {
 			_checkForNewGeneral();
@@ -884,8 +787,7 @@ class ThreadPageState extends State<ThreadPage> {
 		super.didUpdateWidget(oldWidget);
 		if (widget.thread != oldWidget.thread) {
 			_pendingUpdateHapticFeedback = false;
-			_cached.clear();
-			_cachingQueue.clear();
+			_threadPreload.release();
 			_passedFirstLoad = false;
 			_ensureAllTranslatedError = null;
 			_threadStateListenable?.removeListener(_onThreadStateListenableUpdate);
@@ -896,12 +798,13 @@ class ThreadPageState extends State<ThreadPage> {
 			_weakNavigatorKey.currentState!.popAllExceptFirst();
 			persistentState.save(); // Save old state in case it had pending scroll update to save
 			persistentState = context.read<Persistence>().getThreadState(widget.thread, updateOpenedTime: true);
+			_threadPreload = AttachmentCache.acquirePreload(persistentState);
 			final stateToLoad = persistentState;
 			stateToLoad.ensureThreadLoaded().then((thread) {
 				if (!mounted || persistentState != stateToLoad) return;
 				_archiveToLoad ??= thread?.archiveName;
 				_onThreadStateListenableUpdate();
-				_maybeInitialAutoTranslate(thread);
+				_onInitialThread(thread);
 			});
 			_archiveToLoad = widget.initiallyForceArchive ?? context.read<PersistentBrowserTab?>()?.initiallyForceArchive[widget.thread] ?? persistentState.thread?.archiveName;
 			final oldZone = zone;
@@ -932,9 +835,6 @@ class ThreadPageState extends State<ThreadPage> {
 				blocked = true;
 			}
 			_scrollIfWarranted();
-			if (Settings.instance.autoCacheAttachments) {
-				_waitForProperListBuild().then((_) => _cacheAttachments(automatic: true));
-			}
 			_highlightPosts.clear();
 			_updateHighlightedPosts(restoring: true);
 			if (persistentState.disableUpdates) {
@@ -1149,6 +1049,17 @@ class ThreadPageState extends State<ThreadPage> {
 		await loadFromArchive(null);
 	}
 
+	Future<void> _toggleKeepMediaOffline() async {
+		final threadState = persistentState;
+		await threadState.setKeepMediaOffline(!threadState.keepMediaOffline);
+		if (mounted && threadState == persistentState) {
+			setState(() {});
+			if (threadState.keepMediaOffline) {
+				await _threadPreload.preload();
+			}
+		}
+	}
+
 	Future<void> _tapWatchButton({required bool long}) async {
 		if (_showingWatchMenu) {
 			return;
@@ -1354,7 +1265,6 @@ class ThreadPageState extends State<ThreadPage> {
 		}
 		final tmpPersistentState = persistentState;
 		final site = context.read<ImageboardSite>();
-		final settings = Settings.instance;
 		final notifications = context.read<Notifications>();
 		final oldThread = tmpPersistentState.thread;
 		final bool firstLoad = oldThread == null;
@@ -1470,9 +1380,8 @@ class ThreadPageState extends State<ThreadPage> {
 					}
 				}
 			});
-			_postUpdateCallbacks.add(() => _updateCached(onscreenOnly: false));
-			if (settings.autoCacheAttachments) {
-				_postUpdateCallbacks.add(() => _cacheAttachments(automatic: true));
+			if (persistentState == tmpPersistentState) {
+				_maybePreloadAttachments();
 			}
 		}
 		else if (firstLoad && tmpPersistentState == persistentState) {
@@ -1849,17 +1758,18 @@ class ThreadPageState extends State<ThreadPage> {
 											setState(() {});
 										},
 										child: AdaptiveIconButton(
-											onPressed: persistentState.incognito ? null : () {
+											onPressed: persistentState.incognito ? null : () async {
 												lightHapticFeedback();
-												if (persistentState.savedTime != null) {
-													persistentState.savedTime = null;
+												persistentState.thread ??= persistentState.imageboard?.site.getThreadFromCatalogCache(persistentState.identifier);
+												final saving = persistentState.savedTime == null;
+												persistentState.savedTime = saving ? DateTime.now() : null;
+												if (saving && Settings.instance.keepMediaOfflineOnSave && !persistentState.keepMediaOffline) {
+													await _toggleKeepMediaOffline();
 												}
 												else {
-													persistentState.savedTime = DateTime.now();
+													persistentState.save();
+													setState(() {});
 												}
-												persistentState.thread ??= persistentState.imageboard?.site.getThreadFromCatalogCache(persistentState.identifier);
-												persistentState.save();
-												setState(() {});
 											},
 											icon: Icon(persistentState.incognito ?
 																		CupertinoIcons.eye_slash :
@@ -2563,9 +2473,8 @@ class ThreadPageState extends State<ThreadPage> {
 																				}
 																			})]
 																		],
-																		cachedAttachments: _cached,
-																		attachmentsCachingQueue: _cachingQueue,
-																		startCaching: () => _cacheAttachments(automatic: false),
+																		preload: _threadPreload,
+																		toggleKeepMediaOffline: _toggleKeepMediaOffline,
 																		openGalleryGrid: () => _showGalleryFromNextImage(initiallyShowGrid: true),
 																		suggestedThread: _suggestedNewGeneral == null ? null : (
 																			label: _suggestedNewGeneral?.$2 ?? '',
@@ -2646,9 +2555,8 @@ class ThreadPageState extends State<ThreadPage> {
 			setHandoffUrl(null);
 		}
 		zone.dispose();
-		_cachingQueue.clear();
+		_threadPreload.release();
 		_glowingPostsAnimation.dispose();
-		_cacheSubscription.cancel();
 	}
 }
 
@@ -2670,9 +2578,8 @@ class _ThreadPositionIndicator extends StatefulWidget {
 	final bool blocked;
 	final int boardSemanticId;
 	final List<List<(String, Widget, VoidCallback)>> developerModeButtons;
-	final Map<Attachment, _AttachmentCachingStatus> cachedAttachments;
-	final List<Attachment> attachmentsCachingQueue;
-	final VoidCallback startCaching;
+	final ThreadPreload preload;
+	final Future<void> Function() toggleKeepMediaOffline;
 	final VoidCallback openGalleryGrid;
 	final SuggestedNewThread? suggestedThread;
 	final GlobalKey<ReplyBoxState> replyBoxKey;
@@ -2700,9 +2607,8 @@ class _ThreadPositionIndicator extends StatefulWidget {
 		required this.passedFirstLoad,
 		required this.blocked,
 		required this.boardSemanticId,
-		required this.cachedAttachments,
-		required this.attachmentsCachingQueue,
-		required this.startCaching,
+		required this.preload,
+		required this.toggleKeepMediaOffline,
 		required this.openGalleryGrid,
 		required this.suggestedThread,
 		required this.replyBoxKey,
@@ -2938,6 +2844,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 			curve: Curves.ease
 		);
 		_menuScrollController = ScrollController();
+		widget.preload.addListener(_onPreloadChange);
 		widget.listController.slowScrolls.addListener(_onSlowScroll);
 		_lastUpdatingNow = widget.listController.state?.updatingNow;
 		_lastUpdatingNow?.addListener(_onUpdatingNowChange);
@@ -2952,6 +2859,13 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 	@override
 	void didUpdateWidget(_ThreadPositionIndicator oldWidget) {
 		super.didUpdateWidget(oldWidget);
+		if (widget.preload != oldWidget.preload) {
+			oldWidget.preload.removeListener(_onPreloadChange);
+			widget.preload.addListener(_onPreloadChange);
+			if (!_buttonsAnimationController.isDismissed && !widget.preload.isRunning) {
+				widget.preload.checkCache();
+			}
+		}
 		if (widget.persistentState != oldWidget.persistentState) {
 			_filteredPosts = null;
 		}
@@ -3043,8 +2957,21 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 		setAdditionalSafeAreaInsets('menu${widget.boardSemanticId}', EdgeInsets.zero);
 	}
 
+	void _onPreloadChange() {
+		// Rebuild the menu when Preload can appear, disappear or change enabled state.
+		// isRunning is already true at startup, before we've filled the queue, and
+		// stays true after cancellation clears it until the current download finishes.
+		// While files are queued, the two ListenableBuilders update the counts directly.
+		if (!widget.preload.isRunning || widget.preload.remainingCount == 0) {
+			setState(() {});
+		}
+	}
+
 	void _showMenu() {
 		_buttonsAnimationController.forward();
+		if (!widget.preload.isRunning) {
+			widget.preload.checkCache();
+		}
 		_scheduleAdditionalSafeAreaInsetsShow();
 	}
 
@@ -3134,10 +3061,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 			}
 		}
 		final youIds = widget.persistentState.youIds;
-		final uncachedCount = widget.cachedAttachments.values.where((v) => !v.isCached).length;
-		final uncachedMB = (widget.cachedAttachments.entries.map((e) => e.value.isCached ? 0 : e.key.sizeInBytes ?? 0).fold(0, (a, b) => a + b) / kMB);
-		final uncachedMBIsUncertain = widget.cachedAttachments.entries.any((e) => !e.value.isCached && e.key.sizeInBytes == null);
-		final cachingButtonLabel = '${uncachedMB.ceil()}${uncachedMBIsUncertain ? '+' : ''} MB';
+		final canPreload = !widget.preload.isRunning && widget.preload.remainingCount > 0;
 		final showGalleryGridButton = Settings.showGalleryGridButtonSetting.watch(context);
 		final showAttachmentsPageButton = Settings.showAttachmentsPageButtonSetting.watch(context);
 		final replyButtonAtBottom = Settings.replyButtonAtBottomSetting.watch(context);
@@ -3226,18 +3150,49 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 														)
 													);
 												})],
-												if (realImageCount > 0) [(
-													describeCount(realImageCount, 'image'),
-													const RotatedBox(
-														quarterTurns: 1,
-														child: Icon(CupertinoIcons.rectangle_split_3x1, size: 19, applyTextScaling: true)
+												if (realImageCount > 0) [
+													(
+														describeCount(realImageCount, 'image'),
+														const RotatedBox(
+															quarterTurns: 1,
+															child: Icon(CupertinoIcons.rectangle_split_3x1, size: 19, applyTextScaling: true)
+														),
+														showAttachmentsPage
 													),
-													showAttachmentsPage
-												), (
-													uncachedCount == 0 ? '' : 'Preload $uncachedCount${uncachedMB == 0 ? '' : ' (${uncachedMBIsUncertain ? '>' : ''}${uncachedMB.ceil()} MB)'}',
-													const Icon(CupertinoIcons.cloud_download, size: 19, applyTextScaling: true),
-													(widget.attachmentsCachingQueue.isEmpty && widget.cachedAttachments.values.any((v) => !v.isCached)) ? widget.startCaching : null
-												)],
+													if (!widget.persistentState.keepMediaOffline || canPreload) (
+														'',
+														ListenableBuilder(
+															listenable: widget.preload,
+															child: const Icon(CupertinoIcons.cloud_download, size: 19, applyTextScaling: true),
+															builder: (context, icon) {
+																final preload = widget.preload;
+																final count = preload.remainingCount;
+																final mb = preload.remainingMB;
+																if (count == 0) {
+																	return icon!;
+																}
+																return Row(
+																	mainAxisSize: MainAxisSize.min,
+																	children: [
+																		Text('Preload $count${mb == 0 ? '' : ' (${preload.hasUnknownSizes ? '>' : ''}$mb MB)'}'),
+																		const SizedBox(width: 8),
+																		icon!
+																	]
+																);
+															}
+														),
+														canPreload ? widget.preload.preload : null
+													),
+													if (!widget.persistentState.incognito) (
+														'Offline',
+														Icon(
+															widget.persistentState.keepMediaOffline ? CupertinoIcons.check_mark : CupertinoIcons.tray_arrow_down,
+															size: 19,
+															applyTextScaling: true
+														),
+														widget.toggleKeepMediaOffline
+													)
+												],
 												[('Search', const Icon(CupertinoIcons.search, size: 19, applyTextScaling: true), widget.listController.focusSearch)],
 												if (site.archives.isEmpty) [('Archive', const Icon(CupertinoIcons.archivebox, size: 19, applyTextScaling: true), null)]
 												else [
@@ -3546,35 +3501,45 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 							Builder(
 								builder: (context) {
 									final children = [
-										if (!widget.blocked && widget.attachmentsCachingQueue.isNotEmpty) ...[
-											AdaptiveFilledButton(
-												onPressed: () async {
-													final cancel = await confirm(context, 'Cancel preloading?');
-													if (mounted && cancel) {
-														widget.attachmentsCachingQueue.clear(); // Hacky...
-													}
-												},
-												padding: const EdgeInsets.all(8),
-												minimumSize: Size.zero,
-												child: Row(
-													mainAxisSize: MainAxisSize.min,
-													crossAxisAlignment: CrossAxisAlignment.center,
-													children: [
-														Icon(Adaptive.icons.photo, size: 19, applyTextScaling: true),
-														ConstrainedBox(
-															constraints: BoxConstraints(
-																minWidth: MediaQuery.textScalerOf(context).scale(24) * max(1, 0.5 * cachingButtonLabel.length)
-															),
-															child: Text(cachingButtonLabel, textAlign: TextAlign.center),
-														),
-														CupertinoActivityIndicator(
-															color: theme.backgroundColor
-														),
-													]
-												)
-											),
-											const SizedBox(width: 8)
-										],
+										if (!widget.blocked) ListenableBuilder(
+											listenable: widget.preload,
+											builder: (context, _) {
+												final preload = widget.preload;
+												if (!preload.isRunning || preload.remainingCount == 0) {
+													return const SizedBox.shrink();
+												}
+												final cachingButtonLabel = '${preload.remainingMB}${preload.hasUnknownSizes ? '+' : ''} MB';
+												return Padding(
+													padding: widget.reversed ? const EdgeInsets.only(left: 8) : const EdgeInsets.only(right: 8),
+													child: AdaptiveFilledButton(
+														onPressed: () async {
+															final cancel = await confirm(context, 'Cancel preloading?');
+															if (mounted && cancel) {
+																preload.cancel();
+															}
+														},
+														padding: const EdgeInsets.all(8),
+														minimumSize: Size.zero,
+														child: Row(
+															mainAxisSize: MainAxisSize.min,
+															crossAxisAlignment: CrossAxisAlignment.center,
+															children: [
+																Icon(Adaptive.icons.photo, size: 19, applyTextScaling: true),
+																ConstrainedBox(
+																	constraints: BoxConstraints(
+																		minWidth: MediaQuery.textScalerOf(context).scale(24) * max(1, 0.5 * cachingButtonLabel.length)
+																	),
+																	child: Text(cachingButtonLabel, textAlign: TextAlign.center),
+																),
+																CupertinoActivityIndicator(
+																	color: theme.backgroundColor
+																),
+															]
+														)
+													)
+												);
+											}
+										),
 										if (!widget.blocked && widget.listController.state?.originalList != null) AnimatedBuilder(
 											animation: widget.listController,
 											builder: (context, _) => ValueListenableBuilder(
@@ -4119,6 +4084,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 
 	@override
 	void dispose() {
+		widget.preload.removeListener(_onPreloadChange);
 		super.dispose();
 		widget.listController.slowScrolls.removeListener(_onSlowScroll);
 		widget.listController.state?.updatingNow.removeListener(_onUpdatingNowChange);

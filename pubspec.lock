@@ -373,7 +373,7 @@ packages:
     description:
       path: "."
       ref: master
-      resolved-ref: cdf627c7882566bf8efaf28787a3dede1bb4d766
+      resolved-ref: a681b8c02821105cb040139ce9499b942ecbeb48
       url: "https://github.com/moffatman/extended_image_library.git"
     source: git
     version: "4.0.5"
@@ -1220,7 +1220,7 @@ packages:
     source: hosted
     version: "3.2.1"
   path:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: path
       sha256: "75cca69d1490965be98c73ceaea117e8a04dd21217b37b292c9ddbec0d955bc5"

@@ -2867,6 +2867,30 @@ class SavedSettingsFields {
     fieldName: 'useHttp3',
     merger: PrimitiveMerger(),
   );
+  static int getAutomaticCacheClearMB(SavedSettings x) =>
+      x.automaticCacheClearMB;
+  static void setAutomaticCacheClearMB(SavedSettings x, int v) =>
+      x.automaticCacheClearMB = v;
+  static const int kAutomaticCacheClearMB = 222;
+  static const automaticCacheClearMB = HiveFieldAdapter<SavedSettings, int>(
+    getter: getAutomaticCacheClearMB,
+    setter: setAutomaticCacheClearMB,
+    fieldNumber: kAutomaticCacheClearMB,
+    fieldName: 'automaticCacheClearMB',
+    merger: PrimitiveMerger(),
+  );
+  static bool getKeepMediaOfflineOnSave(SavedSettings x) =>
+      x.keepMediaOfflineOnSave;
+  static void setKeepMediaOfflineOnSave(SavedSettings x, bool v) =>
+      x.keepMediaOfflineOnSave = v;
+  static const int kKeepMediaOfflineOnSave = 223;
+  static const keepMediaOfflineOnSave = HiveFieldAdapter<SavedSettings, bool>(
+    getter: getKeepMediaOfflineOnSave,
+    setter: setKeepMediaOfflineOnSave,
+    fieldNumber: kKeepMediaOfflineOnSave,
+    fieldName: 'keepMediaOfflineOnSave',
+    merger: PrimitiveMerger(),
+  );
 }
 
 class SavedSettingsAdapter extends TypeAdapter<SavedSettings> {
@@ -3088,13 +3112,15 @@ class SavedSettingsAdapter extends TypeAdapter<SavedSettings> {
     218: SavedSettingsFields.showAttachmentsPageButton,
     219: SavedSettingsFields.tabBarPagesAlignedToEnd,
     220: SavedSettingsFields.usePaginatedTabBar,
-    221: SavedSettingsFields.useHttp3
+    221: SavedSettingsFields.useHttp3,
+    222: SavedSettingsFields.automaticCacheClearMB,
+    223: SavedSettingsFields.keepMediaOfflineOnSave
   };
 
   @override
   SavedSettings read(BinaryReader reader) {
     final numOfFields = reader.readByte();
-    final List<dynamic> fields = List.filled(222, null);
+    final List<dynamic> fields = List.filled(224, null);
     for (int i = 0; i < numOfFields; i++) {
       final int fieldId = reader.readByte();
       final dynamic value = reader.read();
@@ -3329,13 +3355,15 @@ class SavedSettingsAdapter extends TypeAdapter<SavedSettings> {
       tabBarPagesAlignedToEnd: fields[219] as bool?,
       usePaginatedTabBar: fields[220] as bool?,
       useHttp3: fields[221] as bool?,
+      automaticCacheClearMB: fields[222] as int?,
+      keepMediaOfflineOnSave: fields[223] as bool?,
     );
   }
 
   @override
   void write(BinaryWriter writer, SavedSettings obj) {
     writer
-      ..writeByte(209)
+      ..writeByte(211)
       ..writeByte(0)
       ..write(obj.autoloadAttachments)
       ..writeByte(1)
@@ -3753,7 +3781,11 @@ class SavedSettingsAdapter extends TypeAdapter<SavedSettings> {
       ..writeByte(220)
       ..write(obj.usePaginatedTabBar)
       ..writeByte(221)
-      ..write(obj.useHttp3);
+      ..write(obj.useHttp3)
+      ..writeByte(222)
+      ..write(obj.automaticCacheClearMB)
+      ..writeByte(223)
+      ..write(obj.keepMediaOfflineOnSave);
   }
 
   @override

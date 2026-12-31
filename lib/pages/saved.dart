@@ -2148,10 +2148,7 @@ class MissingAttachmentsControls extends StatelessWidget {
 				try {
 					// Try naive URL
 					await attachment.imageboard.site.client.download(attachment.item.attachment.url, attachment.item.file.path, options: Options(
-						headers: {
-							...attachment.imageboard.site.getHeaders(attachment.item.attachment),
-							if (attachment.item.attachment.useRandomUseragent) 'user-agent': makeRandomUserAgent()
-						}
+						headers: attachment.imageboard.site.getHeaders(attachment.item.attachment)
 					));
 					return true;
 				}
@@ -2173,10 +2170,7 @@ class MissingAttachmentsControls extends StatelessWidget {
 								throw Exception('Attachment not really archived on ${thread.archiveName}');
 							}
 							final response = await attachment.imageboard.site.client.head(found.url, options: Options(
-								headers: {
-									...attachment.imageboard.site.getHeaders(found),
-									if (found.useRandomUseragent) 'user-agent': makeRandomUserAgent()
-								},
+								headers: attachment.imageboard.site.getHeaders(found),
 								followRedirects: false,
 								validateStatus: (_) => true
 							));
@@ -2193,10 +2187,7 @@ class MissingAttachmentsControls extends StatelessWidget {
 						final found = _findMatchingAttachment(archivedThread, attachment.item.attachment)?.attachment;
 						if (found != null) {
 							await attachment.imageboard.site.client.download(redirectUrls[found.url] ?? found.url, attachment.item.file.path, options: Options(
-								headers: {
-									...attachment.imageboard.site.getHeaders(found),
-									if (found.useRandomUseragent) 'user-agent': makeRandomUserAgent()
-								}
+								headers: attachment.imageboard.site.getHeaders(found)
 							));
 							return true;
 						}

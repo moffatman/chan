@@ -8,9 +8,12 @@ import 'package:chan/pages/web_image_picker.dart';
 import 'package:chan/services/apple.dart';
 import 'package:chan/services/filtering.dart';
 import 'package:chan/services/imageboard.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/settings.dart';
+import 'package:chan/services/soundposts.dart';
 import 'package:chan/services/storage.dart';
+import 'package:chan/services/streaming_mp4.dart';
 import 'package:chan/services/theme.dart';
 import 'package:chan/services/util.dart';
 import 'package:chan/sites/imageboard_site.dart';
@@ -75,9 +78,7 @@ Future<String?> _copyFileToSafeLocation(String? path) async {
 	if (path == null) {
 		return null;
 	}
-	// Copy to a timestamp dir. So that multiple picks will get a new path, avoid stale caching
-	final parent = Persistence.temporaryDirectory.dir('inboxcache/${DateTime.now().millisecondsSinceEpoch}');
-	await parent.create(recursive: true);
+	final parent = await Persistence.createInboxDirectory();
 	final destPath = parent.child(FileBasename.get(path));
 	final stat = await File(path).stat();
 	if (stat.type == FileSystemEntityType.directory) {
@@ -92,7 +93,7 @@ Future<String?> _copyFileToSafeLocation(String? path) async {
 	return destPath;
 }
 
-Future<File?> downloadToShareCache({
+Future<File?> downloadTemporaryFile({
 	required BuildContext context,
 	required Uri url
 }) async {
@@ -101,15 +102,19 @@ Future<File?> downloadToShareCache({
 		context.read<ImageboardSite?>()?.client ??
 		Settings.instance.client;
 	final filename = url.pathSegments.tryLast;
-	await Persistence.shareCacheDirectory.create(recursive: true);
-	if (!context.mounted) {
-		return null;
-	}
-	final path = Persistence.shareCacheDirectory.child('${DateTime.now().millisecondsSinceEpoch}_${filename ?? ''}');
 	return await modalLoad(context, 'Downloading...', (controller) async {
-		final alreadyCached = await getCachedImageFile(url.toString());
+		final alreadyCached = await AttachmentCache.find(AttachmentCache.url(url.toString())) ??
+			await getCachedImageFile(url.toString());
 		if (alreadyCached != null) {
 			return alreadyCached;
+		}
+		final dir = await Persistence.createInboxDirectory();
+		final String path;
+		if (filename == null || filename.isEmpty) {
+			path = dir.child('download');
+		}
+		else {
+			path = dir.child(FileBasename.get(filename));
 		}
 		try {
 			final response = await client.downloadUri(url, path, onReceiveProgress: (received, total) {
@@ -472,6 +477,140 @@ class _SavedAttachmentsModalState extends State<SavedAttachmentsModal> {
 	}
 }
 
+Future<T?> _offlinePicker<T>(BuildContext context, String title, Widget sliver) {
+	return Navigator.of(context).push<T>(TransparentRoute(
+		builder: (context) => OverscrollModalPage.sliver(
+			sliver: DecoratedSliver(
+				decoration: BoxDecoration(color: ChanceTheme.backgroundColorOf(context)),
+				sliver: SliverPadding(
+					padding: const EdgeInsets.all(16),
+					sliver: SliverMainAxisGroup(
+						slivers: [
+							SliverToBoxAdapter(
+								child: Center(
+									child: Text(title, style: const TextStyle(fontWeight: FontWeight.bold))
+								)
+							),
+							SliverPadding(
+								padding: const EdgeInsets.only(top: 16),
+								sliver: sliver
+							)
+						]
+					)
+				)
+			)
+		)
+	));
+}
+
+Future<PickedFile?> _pickOfflineFile(BuildContext context, PersistentThreadState state, String title) async {
+	final offlineThreadDirectory = AttachmentCache.offline.dir(state.boxKey);
+	final thread = await state.getThread();
+	final files = <PickedFile>[];
+	if (thread != null) {
+		final imageboardKey = state.imageboardKey;
+		final attachments = {
+			for (final attachment in thread.attachments) AttachmentCache.target(imageboardKey, attachment): attachment,
+			for (final post in thread.posts_)
+				for (final attachment in post.attachments_) AttachmentCache.target(imageboardKey, attachment): attachment
+		};
+		for (final entry in attachments.entries) {
+			final attachment = entry.value;
+			final soundpost = attachment.soundSource != null;
+			for (final target in [
+				if (!soundpost) entry.key,
+				if (StreamingMP4Conversion.target(imageboardKey, attachment) case final converted?) converted,
+				if (soundpost) entry.key
+			]) {
+				final file = offlineThreadDirectory.file(target.filename);
+				if (supportedFileExtensions.contains(file.extensionWithDot?.toLowerCase()) && await file.exists()) {
+					files.add(PickedFile(file.path, overrideFilenameWithoutExtension: attachment.filename.beforeLast('.')));
+					break;
+				}
+			}
+		}
+	}
+	if (!context.mounted) {
+		return null;
+	}
+	if (files.isEmpty) {
+		return _offlinePicker<PickedFile>(context, title, const SliverToBoxAdapter(
+			child: Center(child: Text('No attachments'))
+		));
+	}
+	return _offlinePicker<PickedFile>(context, title, SliverGrid.builder(
+		gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+			maxCrossAxisExtent: 100,
+			mainAxisSpacing: 16,
+			crossAxisSpacing: 16
+		),
+		itemCount: files.length,
+		itemBuilder: (context, i) {
+			final file = files[i];
+			return CupertinoInkwell(
+				padding: EdgeInsets.zero,
+				onPressed: () => Navigator.pop(context, file),
+				child: ClipRRect(
+					borderRadius: BorderRadius.circular(8),
+					child: MediaThumbnail(uri: Uri.file(file.path), fit: BoxFit.contain)
+				)
+			);
+		}
+	));
+}
+
+Future<List<PickedFile>> _pickOfflineThread(BuildContext context, bool allowMultiple) async {
+	final threads = Persistence.sharedThreadStateBox.values.where((s) => s.keepMediaOffline).toList()
+		..sort((a, b) => b.lastOpenedTime.compareTo(a.lastOpenedTime));
+	if (threads.isEmpty) {
+		await _offlinePicker(context, 'Offline Threads', const SliverToBoxAdapter(
+			child: Center(child: Text('No offline threads'))
+		));
+		return [];
+	}
+	final picked = await _offlinePicker<PickedFile>(context, 'Offline Threads', SliverList.builder(
+		itemCount: threads.length,
+		itemBuilder: (context, i) {
+			final state = threads[i];
+			final label = '${state.imageboard?.site.name ?? state.imageboardKey} /${state.board}/${state.id}';
+			return FutureBuilder(
+				future: state.getThread(),
+				builder: (context, snapshot) {
+					final thread = snapshot.data;
+					final title = thread?.title?.nonEmptyOrNull ?? thread?.posts_.tryFirst?.buildText().nonEmptyOrNull;
+					return CupertinoInkwell(
+						onPressed: () async {
+							final file = await _pickOfflineFile(context, state, label);
+							if (file == null || !context.mounted) {
+								return;
+							}
+							Navigator.pop(context, file);
+						},
+						child: Row(
+							children: [
+								Expanded(
+									child: Column(
+										crossAxisAlignment: CrossAxisAlignment.start,
+										children: [
+											if (title != null)
+												Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
+											Text(label)
+										]
+									)
+								),
+								const Icon(CupertinoIcons.chevron_right)
+							]
+						)
+					);
+				}
+			);
+		}
+	));
+	return [
+		if (picked != null) picked
+	];
+}
+
 List<AttachmentPickingSource> getAttachmentSources({
 	required bool includeClipboard
 }) {
@@ -583,9 +722,16 @@ List<AttachmentPickingSource> getAttachmentSources({
 			return [x];
 		}
 	);
+	final anyOffline = Persistence.sharedThreadStateBox.values.any((s) => s.keepMediaOffline);
+	const offline = AttachmentPickingSource(
+		name: 'Offline Threads',
+		icon: CupertinoIcons.tray_arrow_down,
+		pick: _pickOfflineThread
+	);
 	if (Platform.isIOS) {
 		return [
 			if (anySaved) saved,
+			if (anyOffline) offline,
 			gallery,
 			file,
 			web,
@@ -598,6 +744,7 @@ List<AttachmentPickingSource> getAttachmentSources({
 	else if (Platform.isAndroid) {
 		return [
 			if (anySaved) saved,
+			if (anyOffline) offline,
 			gallery,
 			file,
 			if (includeClipboard) clipboard,
@@ -607,6 +754,7 @@ List<AttachmentPickingSource> getAttachmentSources({
 	}
 	else {
 		return [
+			if (anyOffline) offline,
 			file
 		];
 	}

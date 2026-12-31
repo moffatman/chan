@@ -163,7 +163,7 @@ void main() async {
   group('Caching server', () {
     test('normal', () async {
       final root = await Directory.current.createTemp('caching_server_');
-      VideoServer.initializeStatic(root, root, bufferOutput: false);
+      VideoServer.initializeStatic(root, bufferOutput: false);
       final fakeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = HttpClient();
       final requests = <HttpRequest>[];
@@ -171,15 +171,15 @@ void main() async {
         requests.add(request);
       });
       try {
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
         await Future.delayed(const Duration(milliseconds: 1000));
         expect(requests.length, equals(1));
         requests[0].response.bufferOutput = false;
         requests[0].response.contentLength = 10000;
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -202,11 +202,11 @@ void main() async {
         await Future.delayed(const Duration(milliseconds: 100));
         expect(chunks.length, equals(2));
         expect(responseStreamSubscriptionIsDone, isTrue);
-        final file = VideoServer.instance.getFile(digest);
+        final file = await download.complete;
         expect(await file.exists(), isTrue);
         expect(await file.length(), equals(10000));
         // Try a second request, it shouldn't hit the original server, and should return all in one chunk.
-        final clientRequest2 = await client.getUrl(VideoServer.instance.getUri(digest));
+        final clientRequest2 = await client.getUrl(download.url);
         clientRequest2.bufferOutput = false;
         final response2 = await clientRequest2.close();
         chunks.clear();
@@ -232,7 +232,7 @@ void main() async {
         requests[1].response.add(Uint8List(10000));
         await requests[0].response.close();
         await future2;
-        final clientRequest3 = await client.getUrl(VideoServer.instance.getUri(digest));
+        final clientRequest3 = await client.getUrl(download.url);
         clientRequest3.bufferOutput = false;
         final response3 = await clientRequest3.close();
         chunks.clear();
@@ -259,7 +259,7 @@ void main() async {
 
     test('status code 404', () async {
       final root = await Directory.current.createTemp('caching_server_');
-      VideoServer.initializeStatic(root, root, bufferOutput: false);
+      VideoServer.initializeStatic(root, bufferOutput: false);
       final fakeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = HttpClient();
       final requests = <HttpRequest>[];
@@ -267,7 +267,7 @@ void main() async {
         requests.add(request);
       });
       try {
-        final digestFuture0 = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
+        final downloadFuture0 = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(1));
         requests[0].response.bufferOutput = false;
@@ -276,13 +276,13 @@ void main() async {
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
         try {
-          await digestFuture0;
+          await downloadFuture0;
           throw Exception('Did not get expected exception');
         }
         on HTTPStatusException catch (e) {
           expect(e.code, equals(404));
         }
-        final digestFuture1 = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
+        final downloadFuture1 = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(2));
         requests[1].response.bufferOutput = false;
@@ -290,8 +290,8 @@ void main() async {
         requests[1].response.contentLength = 10000;
         requests[1].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture1;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
+        final download = await downloadFuture1;
+        final clientRequest = await client.getUrl(download.url);
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -314,11 +314,11 @@ void main() async {
         await Future.delayed(const Duration(milliseconds: 100));
         expect(chunks.length, equals(2));
         expect(responseStreamSubscriptionIsDone, isTrue);
-        final file = VideoServer.instance.getFile(digest);
+        final file = await download.complete;
         expect(await file.exists(), isTrue);
         expect(await file.length(), equals(10000));
         // Try again
-        final clientRequest2 = await client.getUrl(VideoServer.instance.getUri(digest));
+        final clientRequest2 = await client.getUrl(download.url);
         clientRequest2.bufferOutput = false;
         final response2 = await clientRequest2.close();
         chunks.clear();
@@ -351,16 +351,16 @@ void main() async {
         requests.add(request);
       });
       try {
-        VideoServer.initializeStatic(root, root, bufferOutput: false);
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
+        VideoServer.initializeStatic(root, bufferOutput: false);
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(1));
         requests[0].response.bufferOutput = false;
         requests[0].response.contentLength = 10000;
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -383,8 +383,7 @@ void main() async {
         await Future.delayed(const Duration(milliseconds: 200));
         expect(chunks.length, equals(1));
         expect(responseStreamSubscriptionIsErrored, isTrue);
-        final file = VideoServer.instance.getFile(digest);
-        expect(await file.exists(), isFalse);
+        expect(await root.list().isEmpty, isTrue);
       }
       finally {
         await root.delete(recursive: true);
@@ -395,7 +394,7 @@ void main() async {
 
     test('content', () async {
       final root = await Directory.current.createTemp('caching_server_');
-      VideoServer.initializeStatic(root, root, bufferOutput: false);
+      VideoServer.initializeStatic(root, bufferOutput: false);
       final fakeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = HttpClient();
       final requests = <HttpRequest>[];
@@ -406,15 +405,15 @@ void main() async {
         const int kLength = 10000;
         final random = Random();
         final buffer = Uint8List.fromList(List.generate(kLength, (i) => random.nextInt(256)));
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}')));
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(1));
         requests[0].response.bufferOutput = false;
         requests[0].response.contentLength = kLength;
         requests[0].response.add(buffer.sublist(0, 10));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
         clientRequest.bufferOutput = false;
         const int rangeStart = 1;
         final rangeEndInclusive = 1 + random.nextInt(kLength ~/ 3) + kLength ~/ 2;
@@ -434,7 +433,7 @@ void main() async {
         }
         await requests[0].response.close();
         await Future.delayed(const Duration(milliseconds: 100));
-        final file = VideoServer.instance.getFile(digest);
+        final file = await download.complete;
         expect(await file.exists(), isTrue);
         expect(await file.length(), equals(10000));
         final outputBuffer = (await toListFuture).expand((x) => x).toList();
@@ -449,7 +448,7 @@ void main() async {
 
     test('Sibling', () async {
       final root = await Directory.current.createTemp('caching_server_');
-      VideoServer.initializeStatic(root, root, bufferOutput: false);
+      VideoServer.initializeStatic(root, bufferOutput: false);
       final fakeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = HttpClient();
       final requests = <HttpRequest>[];
@@ -458,7 +457,7 @@ void main() async {
       });
       try {
         final uri1 = Uri.http('localhost:${fakeServer.port}', '/Dir1/File1.ext1');
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: uri1);
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: uri1);
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(1));
         expect(requests[0].requestedUri.path, equals('/Dir1/File1.ext1'));
@@ -466,9 +465,9 @@ void main() async {
         requests[0].response.contentLength = 10000;
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
-        expect(VideoServer.instance.getUri(digest).path, endsWith('.ext1'));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
+        expect(download.url.path, endsWith('.ext1'));
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -491,11 +490,11 @@ void main() async {
         await Future.delayed(const Duration(milliseconds: 100));
         expect(chunks.length, equals(2));
         expect(responseStreamSubscriptionIsDone, isTrue);
-        final file = VideoServer.instance.getFile(digest);
+        final file = await download.complete;
         expect(await file.exists(), isTrue);
         expect(await file.length(), equals(10000));
         // Now try a file relative to the first URI
-        final uri2 = VideoServer.instance.getUri(digest).resolve('./File2.ext2');
+        final uri2 = download.url.resolve('./File2.ext2');
         final clientRequest2 = await client.getUrl(uri2);
         clientRequest2.bufferOutput = false;
         final clientRequest2Future = clientRequest2.close();
@@ -524,7 +523,7 @@ void main() async {
         final file2 = VideoServer.instance.optimisticallyGetFile(uri1.resolve('./File2.ext2'))!;
         expect(await file2.exists(), isTrue);
         expect(await file2.length(), equals(300));
-        await VideoServer.instance.cleanupCachedDownloadTree(digest);
+        await download.dispose();
         expect(await file.exists(), isFalse);
         expect(await file2.exists(), isFalse);
       }
@@ -543,13 +542,13 @@ void main() async {
         requests.add(request);
       });
       try {
-        VideoServer.initializeStatic(root, root, bufferOutput: false);
-        String? digest;
-        bool digestErrored = false;
+        VideoServer.initializeStatic(root, bufferOutput: false);
+        CachingDownload? download;
+        bool downloadErrored = false;
         VideoServer.instance.startCachingDownload(uri: (Uri.http('localhost:${fakeServer.port}', '/test.m3u8'))).then((h) {
-          digest = h;
+          download = h;
         }).catchError((e) {
-          digestErrored = true;
+          downloadErrored = true;
         });
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(1));
@@ -565,8 +564,8 @@ void main() async {
           // Expected, we are prematurely closing the stream
         }
         await Future.delayed(const Duration(milliseconds: 100));
-        expect(digest, isNull);
-        expect(digestErrored, isTrue);
+        expect(download, isNull);
+        expect(downloadErrored, isTrue);
       }
       finally {
         await root.delete(recursive: true);
@@ -577,7 +576,7 @@ void main() async {
 
     test('Sibling incomplete m3u8s', () async {
       final root = await Directory.current.createTemp('caching_server_');
-      VideoServer.initializeStatic(root, root, bufferOutput: false);
+      VideoServer.initializeStatic(root, bufferOutput: false);
       final fakeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = HttpClient();
       final requests = <HttpRequest>[];
@@ -586,7 +585,7 @@ void main() async {
       });
       try {
         final uri1 = Uri.http('localhost:${fakeServer.port}', '/Dir1/File1.ext1');
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: uri1);
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: uri1);
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(1));
         expect(requests[0].requestedUri.path, equals('/Dir1/File1.ext1'));
@@ -594,9 +593,9 @@ void main() async {
         requests[0].response.contentLength = 10000;
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
-        expect(VideoServer.instance.getUri(digest).path, endsWith('.ext1'));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
+        expect(download.url.path, endsWith('.ext1'));
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -619,11 +618,11 @@ void main() async {
         await Future.delayed(const Duration(milliseconds: 100));
         expect(chunks.length, equals(2));
         expect(responseStreamSubscriptionIsDone, isTrue);
-        final file = VideoServer.instance.getFile(digest);
+        final file = await download.complete;
         expect(await file.exists(), isTrue);
         expect(await file.length(), equals(10000));
         // Now try a m3u8 file relative to the first URI
-        final uri2 = VideoServer.instance.getUri(digest).resolve('./File2.m3u8');
+        final uri2 = download.url.resolve('./File2.m3u8');
         final clientRequest2 = await client.getUrl(uri2);
         clientRequest2.bufferOutput = false;
         final clientRequest2Future = clientRequest2.close();
@@ -674,17 +673,17 @@ void main() async {
         requests.add(request);
       });
       try {
-        VideoServer.initializeStatic(root, root, bufferOutput: false, insignificantByteThreshold: 0);
+        VideoServer.initializeStatic(root, bufferOutput: false, insignificantByteThreshold: 0);
         final url = Uri.http('localhost:${fakeServer.port}');
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: url, interruptible: true);
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: url, interruptible: true);
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests[0].method, equals('GET'));
         requests[0].response.bufferOutput = false;
         requests[0].response.contentLength = 10000;
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -709,7 +708,7 @@ void main() async {
         expect(responseStreamSubscriptionIsDone, isTrue);
         expect(responseStreamSubscriptionIsErrored, isTrue);
         await Future.delayed(const Duration(milliseconds: 200));
-        final digestFuture2 = VideoServer.instance.startCachingDownload(uri: url, interruptible: true);
+        final downloadFuture2 = VideoServer.instance.startCachingDownload(uri: url, interruptible: true);
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests.length, equals(2));
         expect(requests[1].method, equals('HEAD'));
@@ -721,11 +720,13 @@ void main() async {
         expect(requests[2].method, equals('GET'));
         expect(requests[2].headers.value(HttpHeaders.rangeHeader), equals('bytes=1000-'));
         requests[2].response.bufferOutput = false;
+        requests[2].response.statusCode = HttpStatus.partialContent;
+        requests[2].response.headers.set(HttpHeaders.contentRangeHeader, 'bytes 1000-9999/10000');
         requests[2].response.contentLength = 9000;
         requests[2].response.add(Uint8List(1));
         await requests[2].response.flush();
-        final digest2 = await digestFuture2;
-        final clientRequest2 = await client.getUrl(VideoServer.instance.getUri(digest2));
+        final download2 = await downloadFuture2;
+        final clientRequest2 = await client.getUrl(download2.url);
         clientRequest2.bufferOutput = false;
         final response2 = await clientRequest2.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -764,17 +765,17 @@ void main() async {
         requests.add(request);
       });
       try {
-        VideoServer.initializeStatic(root, root, bufferOutput: false, insignificantByteThreshold: 0);
+        VideoServer.initializeStatic(root, bufferOutput: false, insignificantByteThreshold: 0);
         final url = Uri.http('localhost:${fakeServer.port}');
-        final digestFuture = VideoServer.instance.startCachingDownload(uri: url, interruptible: true);
+        final downloadFuture = VideoServer.instance.startCachingDownload(uri: url, interruptible: true);
         await Future.delayed(const Duration(milliseconds: 100));
         expect(requests[0].method, equals('GET'));
         requests[0].response.bufferOutput = false;
         requests[0].response.contentLength = 10000;
         requests[0].response.add(Uint8List(1000));
         await requests[0].response.flush();
-        final digest = await digestFuture;
-        final clientRequest = await client.getUrl(VideoServer.instance.getUri(digest));
+        final download = await downloadFuture;
+        final clientRequest = await client.getUrl(download.url);
         clientRequest.bufferOutput = false;
         final response = await clientRequest.close();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -790,7 +791,7 @@ void main() async {
         await Future.delayed(const Duration(milliseconds: 100));
         expect(chunks.length, equals(1));
         expect(chunks[0].length, equals(1000));
-        final clientRequestEnd = await client.getUrl(VideoServer.instance.getUri(digest));
+        final clientRequestEnd = await client.getUrl(download.url);
         clientRequestEnd.bufferOutput = false;
         clientRequestEnd.headers.set(HttpHeaders.rangeHeader, 'bytes=9000-');
         final responseEndFuture = clientRequestEnd.close();
@@ -818,7 +819,7 @@ void main() async {
         expect(chunksEnd[0].length, equals(1000));
         expect(responseEndStreamSubscriptionIsErrored, isFalse);
         expect(responseEndStreamSubscriptionIsDone, isTrue);
-        final clientRequestEnd2 = await client.getUrl(VideoServer.instance.getUri(digest));
+        final clientRequestEnd2 = await client.getUrl(download.url);
         clientRequestEnd2.bufferOutput = false;
         clientRequestEnd2.headers.set(HttpHeaders.rangeHeader, 'bytes=9500-');
         // Should be no upstream request here, and it's served directly from cache

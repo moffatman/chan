@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 
 class MediaThumbnail extends StatefulWidget {
 	final Uri uri;
+	final MediaScan? scan;
+	final ValueChanged<MediaScan>? onScan;
 	final Map<String, String> headers;
 	final String extraCookie;
 	final bool deduplicateCookie;
@@ -15,6 +17,8 @@ class MediaThumbnail extends StatefulWidget {
 	final double? fontSize;
 	const MediaThumbnail({
 		required this.uri,
+		this.scan,
+		this.onScan,
 		this.headers = const {},
 		this.extraCookie = '',
 		this.deduplicateCookie = false,
@@ -37,9 +41,14 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
 	}.contains(ext);
 
 	Future<void> _scan() async {
-		if (isVideo) {
-			scan = await MediaScan.scan(widget.uri, headers: widget.headers, extraCookie: widget.extraCookie, deduplicateCookie: widget.deduplicateCookie);
-			if (mounted) setState(() {});
+		scan = widget.scan;
+		if (scan == null && isVideo) {
+			final uri = widget.uri;
+			final result = await MediaScan.scan(uri, headers: widget.headers, extraCookie: widget.extraCookie, deduplicateCookie: widget.deduplicateCookie);
+			if (mounted && widget.uri == uri && widget.scan == null) {
+				setState(() => scan = result);
+				widget.onScan?.call(result);
+			}
 		}
 	}
 
@@ -52,10 +61,7 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
 	@override
 	void didUpdateWidget(MediaThumbnail old) {
 		super.didUpdateWidget(old);
-		if (widget.uri != old.uri) {
-			setState(() {
-				scan = null;
-			});
+		if (widget.uri != old.uri || widget.scan != old.scan) {
 			_scan();
 		}
 	}
@@ -65,9 +71,9 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
 		return LayoutBuilder(
 			builder: (context, constraints) {
 				Widget? label;
-				if (scan != null) {
-					final minutes = scan!.duration?.inMinutes ?? 0;
-					final seconds = (scan!.duration?.inSeconds ?? 0) - (minutes * 60);
+				if (scan?.duration case final duration?) {
+					final minutes = duration.inMinutes;
+					final seconds = duration.inSeconds - (minutes * 60);
 					if ((seconds + minutes) > 0) {
 						label = Text('${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}', style: TextStyle(fontSize: widget.fontSize));
 						if (Settings.instance.materialStyle) {
@@ -81,6 +87,7 @@ class _MediaThumbnailState extends State<MediaThumbnail> {
 				final image = Image(
 					image: ThumbnailImageProvider(
 						uri: widget.uri,
+						scan: scan,
 						headers: widget.headers,
 						extraCookie: widget.extraCookie,
 						deduplicateCookie: widget.deduplicateCookie

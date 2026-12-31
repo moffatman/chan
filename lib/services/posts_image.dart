@@ -3,6 +3,7 @@ import 'package:chan/models/post.dart';
 import 'package:chan/services/filtering.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/notifications.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/settings.dart';
 import 'package:chan/services/theme.dart';
@@ -304,8 +305,11 @@ Future<File> sharePostsAsImage({
 	final effectiveZone = zone ?? context.read<PostSpanZoneData>();
 	bool needToLoadThumbnails = false;
 	for (final attachment in effectiveZone.findPost(primaryPostId)?.attachments ?? <Attachment>[]) {
-		final url = style.expandPrimaryImage && attachment.type == AttachmentType.image ? attachment.url : attachment.thumbnailUrl;
-		final file = await getCachedImageFile(url);
+		final useOriginal = (style.expandPrimaryImage && attachment.type == AttachmentType.image) ||
+			attachment.thumbnailUrl == attachment.url;
+		final file = useOriginal
+			? await AttachmentCache.find(AttachmentCache.target(imageboard.key, attachment))
+			: await getCachedImageFile(attachment.thumbnailUrl);
 		if (file == null) {
 			needToLoadThumbnails = true;
 			break;
@@ -349,7 +353,7 @@ Future<File> sharePostsAsImage({
 		// Lazy hack
 		delay: needToLoadThumbnails ? const Duration(seconds: 2) : const Duration(milliseconds: 500)
 	);
-	final file = Persistence.shareCacheDirectory.file('${imageboard.site.name}_${effectiveZone.board}_$primaryPostId.png');
+	final file = (await Persistence.createTemporaryDirectory()).file('${imageboard.site.name}_${effectiveZone.board}_$primaryPostId.png');
 	await file.create(recursive: true);
 	await file.writeAsBytes(img);
 	return file;

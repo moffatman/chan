@@ -191,7 +191,7 @@ class HistoryPageState extends State<HistoryPage> {
 															context: context,
 															message: 'Thread deleted from history',
 															onUndo: () async {
-																await Persistence.sharedThreadStateBox.put(state.boxKey, state);
+																await state.restore();
 																if (watch != null) {
 																	await state.imageboard?.notifications.insertWatch(watch);
 																}

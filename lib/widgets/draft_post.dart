@@ -1,5 +1,6 @@
 
 import 'package:chan/services/imageboard.dart';
+import 'package:chan/services/media.dart';
 import 'package:chan/services/settings.dart';
 import 'package:chan/services/text_highlighting.dart';
 import 'package:chan/sites/imageboard_site.dart';
@@ -15,7 +16,7 @@ enum DraftPostWidgetOrigin {
 	elsewhere
 }
 
-class DraftPostWidget extends StatelessWidget {
+class DraftPostWidget extends StatefulWidget {
 	final Imageboard imageboard;
 	final DraftPost post;
 	final DraftPostWidgetOrigin origin;
@@ -31,6 +32,33 @@ class DraftPostWidget extends StatelessWidget {
 		super.key
 	});
 
+	@override
+	createState() => _DraftPostWidgetState();
+}
+
+class _DraftPostWidgetState extends State<DraftPostWidget> {
+	@override
+	void initState() {
+		super.initState();
+		widget.post.files.forEach(_scanFile);
+	}
+
+	@override
+	void didUpdateWidget(DraftPostWidget oldWidget) {
+		super.didUpdateWidget(oldWidget);
+		widget.post.files.forEach(_scanFile);
+	}
+
+	Future<void> _scanFile(DraftPostFile file) async {
+		if (file.scan != null) {
+			return;
+		}
+		file.scan = await MediaScan.scan(Uri.file(file.path));
+		if (mounted && widget.post.files.contains(file)) {
+			setState(() {});
+		}
+	}
+
 	Widget _buildFile(DraftPostFile file) => ClipRRect(
 		borderRadius: BorderRadius.circular(8),
 		child: ConstrainedBox(
@@ -40,6 +68,10 @@ class DraftPostWidget extends StatelessWidget {
 			),
 			child: MediaThumbnail(
 				uri: Uri.file(file.path),
+				scan: file.scan,
+				onScan: (scan) => setState(() {
+					file.scan = scan;
+				}),
 				fontSize: 10
 			)
 		)
@@ -47,6 +79,9 @@ class DraftPostWidget extends StatelessWidget {
 
 	@override
 	Widget build(BuildContext context) {
+		final imageboard = widget.imageboard;
+		final post = widget.post;
+		final origin = widget.origin;
 		final thread = imageboard.persistence.getThreadStateIfExists(post.thread)?.thread;
 		final isArchived = thread?.isArchived ?? false;
 		String? title = (thread?.title ?? thread?.posts_.tryFirst?.buildText().nonEmptyOrNull);
@@ -68,8 +103,8 @@ class DraftPostWidget extends StatelessWidget {
 						post: post,
 						settings: context.watch<Settings>(),
 						theme: context.watch<SavedTheme>(),
-						time: time,
-						id: id
+						time: widget.time,
+						id: widget.id
 					)
 				),
 				Padding(

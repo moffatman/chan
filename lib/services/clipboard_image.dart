@@ -27,7 +27,7 @@ Future<File?> getClipboardImageAsFile(BuildContext context) async {
 			ext = 'jpg';
 		}
 		if (ext != null) {
-			final f = Persistence.shareCacheDirectory.file('${DateTime.now().millisecondsSinceEpoch}.$ext');
+			final f = (await Persistence.createInboxDirectory()).file('clipboard.$ext');
 			await f.create(recursive: true);
 			await f.writeAsBytes(bytes, flush: true);
 			return f;
@@ -47,7 +47,7 @@ Future<File?> getClipboardImageAsFile(BuildContext context) async {
 		if (!context.mounted) {
 			return null;
 		}
-		return await downloadToShareCache(context: context, url: url);
+		return await downloadTemporaryFile(context: context, url: url);
 	}
 	return null;
 }

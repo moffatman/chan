@@ -7,7 +7,6 @@ import 'package:chan/models/thread.dart';
 import 'package:chan/pages/gallery.dart';
 import 'package:chan/services/apple.dart';
 import 'package:chan/services/imageboard.dart';
-import 'package:chan/services/network_image_provider.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/settings.dart';
 import 'package:chan/services/soundposts.dart';
@@ -234,15 +233,10 @@ class _AttachmentsPageState extends State<AttachmentsPage> {
 									onPressed: () async {
 										final lastPrimary = _lastPrimaryController;
 										lastPrimary?.isPrimary = false;
-										final goodSource = _getController(attachment).goodImagePublicSource;
+										final controller = _getController(attachment);
 										if (attachment.attachment.type == AttachmentType.image) {
 											// Ensure full-resolution copy is loaded into the image cache
-											final stream = CNetworkImageProvider(
-												goodSource.toString(),
-												client: _getController(attachment).site.client,
-												cache: true,
-												headers: _getController(attachment).getHeaders(goodSource)
-											).resolve(ImageConfiguration.empty);
+											final stream = controller.imageProvider(controller.goodImagePublicSource).resolve(ImageConfiguration.empty);
 											final completer = Completer<void>();
 											ImageStreamListener? listener;
 											stream.addListener(listener = ImageStreamListener((image, synchronousCall) {

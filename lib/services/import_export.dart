@@ -40,7 +40,8 @@ Future<File> export({
 	required bool includeSavedAttachments,
 	required bool includeFullHistory
 }) async {
-	final destination = Persistence.temporaryDirectory.child('${DateTime.now().secondsSinceEpoch}.backup.zip');
+	final dir = await Persistence.createTemporaryDirectory();
+	final destination = dir.child('${DateTime.now().secondsSinceEpoch}.backup.zip');
 	final compressibleFiles = <String>[];
 	final renamedCompressibleFiles = <(String, String)>[];
 	final uncompressibleDirs = <String>[];
@@ -102,7 +103,8 @@ Future<File> export({
 
 Future<File> exportJson() async {
 	final encoder = ZipFileEncoder();
-	final zipPath = Persistence.temporaryDirectory.child('${DateTime.now().secondsSinceEpoch}.json.zip');
+	final dir = await Persistence.createTemporaryDirectory();
+	final zipPath = dir.child('${DateTime.now().secondsSinceEpoch}.json.zip');
 	encoder.create(zipPath);
 	void dumpOne(String path, dynamic object) {
 		// ArchiveFile.file only works for ascii
@@ -199,8 +201,7 @@ class ImportLogSummary extends ImportLog {
 Future<List<ImportLog>> import(File archive) async {
 	final log = <ImportLog>[];
 	try {
-		final dir = Persistence.temporaryDirectory.dir('import-${DateTime.now().millisecondsSinceEpoch}');
-		await dir.create(recursive: true);
+		final dir = await Persistence.createTemporaryDirectory();
 		await extractFileToDisk(archive.path, dir.path);
 		Future<void> hiveImportSingleton<T extends HiveObject>({
 			required String type,
@@ -223,8 +224,8 @@ Future<List<ImportLog>> import(File archive) async {
 				log.add(ImportLogFailure(filename: '$name.hive', type: type, message: 'Could not open file: $e'));
 				return;
 			}
-			print(box.keys);
 			final theirs = box.get(yours.key);
+			await box.close();
 			if (theirs == null) {
 				log.add(ImportLogFailure(filename: '$name.hive', type: type, message: 'Missing value for key "${yours.key}"'));
 				return;
@@ -279,6 +280,7 @@ Future<List<ImportLog>> import(File archive) async {
 			required String type,
 			required FieldMerger<T> merger,
 			required Box<T> yourBox,
+			void Function(T)? onAdded,
 			List<String> skipPaths = const []
 		}) async {
 			if (!(await Hive.boxExists(yourBox.name, path: dir.path))) {
@@ -305,7 +307,9 @@ Future<List<ImportLog>> import(File archive) async {
 				final yours = yourBox.get(key);
 				if (yours == null) {
 					newCount++;
-					await yourBox.put(key, Hive.decode(Hive.encode(theirs)) as T);
+					final added = Hive.decode(Hive.encode(theirs)) as T;
+					onAdded?.call(added);
+					await yourBox.put(key, added);
 					continue;
 				}
 				final results = Hive.merge(
@@ -507,7 +511,9 @@ Future<List<ImportLog>> import(File archive) async {
 			type: 'Thread States',
 			merger: const ResolvedAdaptedMerger(PersistentThreadStateAdapter()),
 			yourBox: Persistence.sharedThreadStateBox,
+			onAdded: (state) => state.keepMediaOffline = false,
 			skipPaths: [
+				PersistentThreadStateFields.keepMediaOffline.fieldName,
 				PersistentThreadStateFields.lastSeenPostId.fieldName,
 				PersistentThreadStateFields.lastOpenedTime.fieldName,
 				PersistentThreadStateFields.firstVisiblePostId.fieldName,

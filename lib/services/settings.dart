@@ -1280,6 +1280,10 @@ class SavedSettings extends HiveObject {
 	bool usePaginatedTabBar;
 	@HiveField(221)
 	bool useHttp3;
+	@HiveField(222)
+	int automaticCacheClearMB;
+	@HiveField(223)
+	bool keepMediaOfflineOnSave;
 
 	SavedSettings({
 		AutoloadAttachmentsSetting? autoloadAttachments,
@@ -1503,6 +1507,8 @@ class SavedSettings extends HiveObject {
 		bool? tabBarPagesAlignedToEnd,
 		bool? usePaginatedTabBar,
 		bool? useHttp3,
+		int? automaticCacheClearMB,
+		bool? keepMediaOfflineOnSave,
 	}): autoloadAttachments = autoloadAttachments ?? AutoloadAttachmentsSetting.wifi,
 		theme = theme ?? TristateSystemSetting.system,
 		hideOldStickiedThreads = hideOldStickiedThreads ?? false,
@@ -1741,7 +1747,9 @@ class SavedSettings extends HiveObject {
 		showAttachmentsPageButton = showAttachmentsPageButton ?? false,
 		tabBarPagesAlignedToEnd = tabBarPagesAlignedToEnd ?? false,
 		usePaginatedTabBar = usePaginatedTabBar ?? true,
-		useHttp3 = useHttp3 ?? true {
+		useHttp3 = useHttp3 ?? true,
+		automaticCacheClearMB = automaticCacheClearMB ?? -1024,
+		keepMediaOfflineOnSave = keepMediaOfflineOnSave ?? false {
 		if (!this.appliedMigrations.contains('filters')) {
 			this.filterConfiguration = this.filterConfiguration.replaceAllMapped(RegExp(r'^(\/.*\/.*)(;save)(.*)$', multiLine: true), (m) {
 				return '${m.group(1)};save;highlight${m.group(3)}';
@@ -3153,6 +3161,12 @@ class Settings extends ChangeNotifier {
 
 	static const useHttp3Setting = SavedSetting(SavedSettingsFields.useHttp3);
 	bool get useHttp3 => useHttp3Setting(this);
+
+	static const automaticCacheClearMBSetting = SavedSetting(SavedSettingsFields.automaticCacheClearMB);
+	int get automaticCacheClearMB => automaticCacheClearMBSetting(this);
+
+	static const keepMediaOfflineOnSaveSetting = SavedSetting(SavedSettingsFields.keepMediaOfflineOnSave);
+	bool get keepMediaOfflineOnSave => keepMediaOfflineOnSaveSetting(this);
 
 	final List<VoidCallback> _appResumeCallbacks = [];
 	void addAppResumeCallback(VoidCallback task) {

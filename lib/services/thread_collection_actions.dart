@@ -6,6 +6,7 @@ import 'package:chan/services/settings.dart';
 import 'package:chan/services/sorting.dart';
 import 'package:chan/services/thread_watcher.dart';
 import 'package:chan/services/util.dart';
+import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/tab_menu.dart';
 import 'package:chan/widgets/util.dart';
@@ -263,8 +264,14 @@ Future<void> showDeleteHistoryPopup(BuildContext context) async {
 		barrierDismissible: true,
 		builder: (context) => StatefulBuilder(
 			builder: (context, setDialogState) {
-				final openTabThreadBoxKeys = Persistence.tabs.map((t) => '${t.imageboardKey}/${t.thread?.board}/${t.thread?.id}').toSet();
-				final states = Persistence.sharedThreadStateBox.values.where((i) => i.savedTime == null && i.threadWatch == null && (settings.includeThreadsYouRepliedToWhenDeletingHistory || i.youIds.isEmpty) && !openTabThreadBoxKeys.contains(i.boxKey)).toList();
+				final openTabThreadBoxKeys = Persistence.tabs.tryMap((tab) => tab.threadStateBoxKey).toSet();
+				final states = Persistence.sharedThreadStateBox.values.where((i) =>
+					!i.keepMediaOffline &&
+					i.savedTime == null &&
+					i.threadWatch == null &&
+					(settings.includeThreadsYouRepliedToWhenDeletingHistory || i.youIds.isEmpty) &&
+					!openTabThreadBoxKeys.contains(i.boxKey)
+				).toList();
 				final thisSessionStates = states.where((s) => !s.lastOpenedTime.isBefore(Persistence.appLaunchTime)).toList();
 				final now = DateTime.now();
 				final lastDayStates = states.where((s) => now.difference(s.lastOpenedTime).inDays < 1).toList();
@@ -347,7 +354,7 @@ Future<void> showDeleteHistoryPopup(BuildContext context) async {
 				message: 'Deleted ${describeCount(toDelete.length, 'thread')}',
 				onUndo: () async {
 					for (final state in toDelete) {
-						await Persistence.sharedThreadStateBox.put(state.boxKey, state);
+						await state.restore();
 					}
 					for (final watch in watches) {
 						await watch.imageboard.notifications.insertWatch(watch.item);

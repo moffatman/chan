@@ -18,7 +18,6 @@ import 'package:chan/services/css.dart';
 import 'package:chan/services/embed.dart';
 import 'package:chan/services/filtering.dart';
 import 'package:chan/services/imageboard.dart';
-import 'package:chan/services/media.dart';
 import 'package:chan/services/network_image_provider.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/report_bug.dart';
@@ -4462,10 +4461,6 @@ TextSpan buildDraftInfoRow({
 	final combineFlagNames = settings.postDisplayFieldOrder.indexOf(PostDisplayField.countryName) == settings.postDisplayFieldOrder.indexOf(PostDisplayField.flag) + 1;
 	const lineBreak = TextSpan(text: '\n');
 	final name = post.name ?? imageboard.site.defaultUsername;
-	final scans = {
-		for (final file in post.files)
-			file: MediaScan.peekCachedFileScan(file.path)
-	};
 	final children = [
 		if (post.threadId == null && (post.subject?.isNotEmpty ?? false)) TextSpan(
 			text: '${post.subject}\n',
@@ -4507,9 +4502,9 @@ TextSpan buildDraftInfoRow({
 					metadata: [
 						for (final file in post.files) (
 							filename: (settings.randomizeFilenames && !file.overrideRandomizeFilenames) ? '[random].${file.fileExt}' : (file.overrideFilename ?? FileBasename.get(file.path)),
-							sizeInBytes: scans[file]?.sizeInBytes,
-							width: scans[file]?.width,
-							height: scans[file]?.height
+							sizeInBytes: file.scan?.sizeInBytes,
+							width: file.scan?.width,
+							height: file.scan?.height
 						)
 					],
 					settings: settings

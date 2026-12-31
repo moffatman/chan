@@ -11,6 +11,7 @@ import 'package:chan/pages/board_switcher.dart';
 import 'package:chan/pages/board_settings.dart';
 import 'package:chan/pages/master_detail.dart';
 import 'package:chan/pages/thread.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/filtering.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/notifications.dart';
@@ -372,6 +373,16 @@ class BoardPageState extends State<BoardPage> {
 
 	CatalogVariant? get _defaultBoardVariant => context.read<Persistence?>()?.browserState.catalogVariants[board?.boardKey];
 	CatalogVariant? get _defaultGlobalVariant => context.read<ImageboardSite?>()?.defaultCatalogVariant;
+
+	Future<void> _preloadOfflineThread(PersistentThreadState threadState) async {
+		final preload = AttachmentCache.acquirePreload(threadState);
+		try {
+			await preload.preload(fromCatalog: true);
+		}
+		finally {
+			preload.release();
+		}
+	}
 
 	@override
 	void initState() {
@@ -776,11 +787,13 @@ class BoardPageState extends State<BoardPage> {
 		final settings = context.watch<Settings>();
 		final mouseSettings = context.watch<MouseSettings>();
 		final persistence = context.watch<Persistence?>();
+		final incognito = context.select<PersistentBrowserTab?, bool>((tab) => tab?.incognito ?? false);
 		final variant = _variant ?? (_defaultBoardVariant ?? _defaultGlobalVariant) ?? CatalogVariant.unsorted;
 		final openInNewTabZone = context.read<OpenInNewTabZone?>();
 		final useCatalogGrid = persistence?.browserState.useCatalogGridPerBoard[board?.boardKey] ?? persistence?.browserState.useCatalogGrid ?? settings.useCatalogGrid;
 		Widget itemBuilder(BuildContext context, Thread thread, RefreshableListItemOptions options) {
 			final isSaved = context.select<Persistence, bool>((p) => p.getThreadStateIfExists(thread.identifier)?.savedTime != null);
+			final isOffline = context.select<Persistence, bool>((p) => p.getThreadStateIfExists(thread.identifier)?.keepMediaOffline ?? false);
 			final isYou = context.select<Persistence, bool>((p) => p.getThreadStateIfExists(thread.identifier)?.youIds.contains(thread.id) ?? false);
 			final watch = context.select<Persistence, ThreadWatch?>((p) => p.getThreadStateIfExists(thread.identifier)?.threadWatch);
 			final isThreadHidden = context.select<Persistence, bool?>((p) => p.browserState.getThreadHiding(thread.identifier));
@@ -832,25 +845,61 @@ class BoardPageState extends State<BoardPage> {
 					else ContextMenuAction(
 						child: const Text('Save thread'),
 						trailingIcon: Adaptive.icons.bookmark,
-						onPressed: () {
-							final threadState = context.read<Persistence>().getThreadState(thread.identifier);
+						onPressed: () async {
+							final persistence = context.read<Persistence>();
+							final threadState = persistence.getThreadState(thread.identifier);
 							if (!threadState.isThreadCached) {
 								threadState.thread = thread;
 							}
 							threadState.savedTime = DateTime.now();
-							threadState.save();
-							context.read<Persistence>().didUpdateBrowserState();
-							setState(() {});
-							showUndoToast(
-								context: context,
-								message: 'Thread saved',
-								onUndo: () {
-									threadState.savedTime = null;
-									threadState.save();
-									context.read<Persistence>().didUpdateBrowserState();
-									setState(() {});
-								}
-							);
+							final enableOfflineOnSave = settings.keepMediaOfflineOnSave && !threadState.incognito && !threadState.keepMediaOffline;
+							if (enableOfflineOnSave) {
+								await threadState.setKeepMediaOffline(true);
+							}
+							else {
+								threadState.save();
+							}
+							persistence.didUpdateBrowserState();
+							if (mounted) {
+								setState(() {});
+								showUndoToast(
+									context: this.context,
+									message: 'Thread saved',
+									onUndo: () async {
+										threadState.savedTime = null;
+										if (enableOfflineOnSave && threadState.keepMediaOffline) {
+											await threadState.setKeepMediaOffline(false);
+										}
+										else {
+											threadState.save();
+										}
+										persistence.didUpdateBrowserState();
+										if (mounted) {
+											setState(() {});
+										}
+									}
+								);
+							}
+							if (enableOfflineOnSave) {
+								await _preloadOfflineThread(threadState);
+							}
+						}
+					),
+					if (imageboard != null && !incognito) ContextMenuAction(
+						child: Text(isOffline ? 'Stop keeping media offline' : 'Keep media offline'),
+						trailingIcon: isOffline ? CupertinoIcons.minus_circle : CupertinoIcons.tray_arrow_down,
+						onPressed: () async {
+							final threadState = context.read<Persistence>().getThreadState(thread.identifier);
+							if (!isOffline && !threadState.isThreadCached) {
+								threadState.thread = thread;
+							}
+							await threadState.setKeepMediaOffline(!isOffline);
+							if (mounted) {
+								setState(() {});
+							}
+							if (threadState.keepMediaOffline) {
+								await _preloadOfflineThread(threadState);
+							}
 						}
 					),
 					if (isYou) ContextMenuAction(
@@ -1260,7 +1309,7 @@ class BoardPageState extends State<BoardPage> {
 								mainAxisSize: MainAxisSize.min,
 								crossAxisAlignment: CrossAxisAlignment.center,
 								children: [
-									if (context.read<PersistentBrowserTab?>()?.incognito ?? false) ...[
+									if (incognito) ...[
 										const Icon(CupertinoIcons.eyeglasses),
 										const Text(' ')
 									],

@@ -119,7 +119,15 @@ class Attachment {
 		required this.sizeInBytes,
 		this.useRandomUseragent = false,
 		this.isRateLimited = false
-	}) : board = intern(board), ext = intern(ext);
+	}) : board = intern(board), ext = intern(_normalizeExtension(ext));
+
+	/// Some old versions didn't put the '.', need to correct them for now
+	static String _normalizeExtension(String ext) {
+		if (ext.isEmpty || ext.contains('/') || ext.contains('\\')) {
+			return '';
+		}
+		return ext.startsWith('.') ? ext : '.$ext';
+	}
 
 	double get aspectRatio {
 		if (width == null || height == null) {

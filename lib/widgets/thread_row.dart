@@ -2,6 +2,7 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:chan/models/attachment.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/screen_size_hacks.dart';
@@ -898,6 +899,35 @@ class ThreadRow extends StatelessWidget {
 				children: settings.imagesOnRight ? rowChildren().reversed.toList() : rowChildren()
 			)
 		);
+		final badges = [
+			if (threadState?.showInHistory == false && forceShowInHistory == true) Icon(CupertinoIcons.eye_slash, color: otherMetadataColor, size: 18),
+			if (watch != null) Icon(CupertinoIcons.bell_fill, color: otherMetadataColor, size: 18),
+			if (watch?.push == true && watch?.pushYousOnly == false) Icon(CupertinoIcons.asterisk_circle, color: otherMetadataColor, size: 18),
+			if (threadState?.savedTime != null) Icon(Adaptive.icons.bookmarkFilled, color: otherMetadataColor, size: 18),
+			if (threadState != null && threadState.keepMediaOffline) StreamBuilder(
+				stream: AttachmentCache.preloadChanges.where((state) => state == threadState),
+				builder: (context, _) {
+					final preload = AttachmentCache.preloadFor(threadState);
+					if (preload == null || !preload.isRunning) {
+						return Icon(CupertinoIcons.tray_arrow_down, color: otherMetadataColor, size: 18);
+					}
+					return Row(
+						mainAxisSize: MainAxisSize.min,
+						children: [
+							CupertinoActivityIndicator(radius: 7, color: otherMetadataColor),
+							if (preload.total > 0) Padding(
+								padding: const EdgeInsets.only(left: 4),
+								child: Text('${preload.completed}/${preload.total}', style: TextStyle(
+									color: otherMetadataColor,
+									fontSize: 12,
+									fontFeatures: const [FontFeature.tabularFigures()]
+								))
+							)
+						]
+					);
+				}
+			)
+		];
 		Widget child = Stack(
 			fit: StackFit.passthrough,
 			children: [
@@ -934,7 +964,7 @@ class ThreadRow extends StatelessWidget {
 						)
 					)
 				],
-				if (watch != null || threadState?.savedTime != null) Positioned.fill(
+				if (badges.isNotEmpty) Positioned.fill(
 					child: Align(
 						alignment: Alignment.topRight,
 						child: Container(
@@ -946,12 +976,7 @@ class ThreadRow extends StatelessWidget {
 							padding: const EdgeInsets.only(top: 2, bottom: 2, left: 6, right: 6),
 							child: Row(
 								mainAxisSize: MainAxisSize.min,
-								children: [
-									if (threadState?.showInHistory == false && forceShowInHistory == true) Icon(CupertinoIcons.eye_slash, color: otherMetadataColor, size: 18),
-									if (watch != null) Icon(CupertinoIcons.bell_fill, color: otherMetadataColor, size: 18),
-									if (watch?.push == true && watch?.pushYousOnly == false) Icon(CupertinoIcons.asterisk_circle, color: otherMetadataColor, size: 18),
-									if (threadState?.savedTime != null) Icon(Adaptive.icons.bookmarkFilled, color: otherMetadataColor, size: 18)
-								]
+								children: badges
 							)
 						)
 					)

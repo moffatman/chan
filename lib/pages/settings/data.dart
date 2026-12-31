@@ -1,7 +1,10 @@
 import 'dart:io';
 
+import 'package:chan/models/attachment.dart';
+import 'package:chan/pages/gallery.dart';
 import 'package:chan/pages/settings/common.dart';
 import 'package:chan/pages/settings/cookies.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/default_user_agent.dart';
 import 'package:chan/services/edit_site_board_map.dart';
 import 'package:chan/services/imageboard.dart';
@@ -17,11 +20,14 @@ import 'package:chan/services/user_agents.dart';
 import 'package:chan/services/util.dart';
 import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
+import 'package:chan/widgets/attachment_thumbnail.dart';
+import 'package:chan/widgets/cupertino_inkwell.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:local_auth/local_auth.dart';
+import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
 bool _exportIncludeSavedAttachments = true;
@@ -42,7 +48,30 @@ class _SettingsCachePanelState extends State<SettingsCachePanel> {
 	@override
 	void initState() {
 		super.initState();
+		AttachmentCache.temporaryBytes.addListener(_updateMediaCacheSize);
 		Future.microtask(_readFilesystemInfo);
+	}
+
+	@override
+	void dispose() {
+		AttachmentCache.temporaryBytes.removeListener(_updateMediaCacheSize);
+		super.dispose();
+	}
+
+	void _updateMediaCacheSize() {
+		final sizes = folderSizes;
+		if (sizes == null) {
+			return;
+		}
+		final cachedMediaBytes = AttachmentCache.temporaryBytes.value;
+		setState(() {
+			if (cachedMediaBytes == 0) {
+				sizes.remove(Persistence.cachedMediaLabel);
+			}
+			else {
+				sizes[Persistence.cachedMediaLabel] = cachedMediaBytes;
+			}
+		});
 	}
 
 	Future<void> _readFilesystemInfo() async {
@@ -51,7 +80,7 @@ class _SettingsCachePanelState extends State<SettingsCachePanel> {
 		setState(() {});
 		folderSizes = await Persistence.getFilesystemCacheSizes();
 		if (!mounted) return;
-		setState(() {});
+		_updateMediaCacheSize();
 	}
 
 	Future<void> _clearCaches() async {
@@ -129,6 +158,13 @@ class _SettingsCachePanelState extends State<SettingsCachePanel> {
 								child: const Text('Recalculate')
 							),
 							AdaptiveFilledButton(
+								padding: const EdgeInsets.all(16)	,
+								onPressed: () => Navigator.of(context).push(adaptivePageRoute(
+									builder: (_) => const _AttachmentCacheBrowserPage()
+								)),
+								child: const Text('Browse')
+							),
+							AdaptiveFilledButton(
 								padding: const EdgeInsets.all(16),
 								onPressed: (folderSizes?.isEmpty ?? true) ? null : (clearing ? null : _clearCaches),
 								child: Text(clearing ? 'Deleting...' : 'Delete all')
@@ -136,6 +172,254 @@ class _SettingsCachePanelState extends State<SettingsCachePanel> {
 						]
 					)
 				]
+			)
+		);
+	}
+}
+
+class _AttachmentCacheBrowserPage extends StatefulWidget {
+	const _AttachmentCacheBrowserPage();
+
+	@override
+	createState() => _AttachmentCacheBrowserPageState();
+}
+
+class _AttachmentCacheBrowserPageState extends State<_AttachmentCacheBrowserPage> {
+	late Future<Map<String, Map<String, int>>> _cacheTree = _readCacheTree();
+
+	Future<Map<String, Map<String, int>>> _readCacheTree() async {
+		// Directory path -> immediate child name -> total bytes.
+		final cacheTree = <String, Map<String, int>>{};
+		for (final root in [AttachmentCache.temporary, AttachmentCache.offline]) {
+			await for (final file in root.list(recursive: true, followLinks: false)) {
+				if (file is! File || file.basename.toLowerCase() == '.ds_store') {
+					continue;
+				}
+				final parts = p.split(p.relative(file.path, from: root.path));
+				final isUrlCache = parts.first == AttachmentCache.otherFolder;
+				final folderDepth = isUrlCache ? 1 : 3;
+				// Files live under other/ or site/board/thread/, optionally in a media subfolder.
+				final inSubfolder = parts.length == folderDepth + 2 && const {'converted', 'thumbs'}.contains(parts[folderDepth]);
+				if (parts.length != folderDepth + 1 && !inSubfolder) {
+					continue;
+				}
+				final size = (await file.stat()).size;
+				if (size < 0) {
+					continue;
+				}
+				String path = isUrlCache ? root.child(AttachmentCache.otherFolder) : root.path;
+				for (final part in parts.skip(isUrlCache ? 1 : 0)) {
+					final children = cacheTree[path] ??= {};
+					children[part] = (children[part] ?? 0) + size;
+					path = p.join(path, part);
+				}
+			}
+		}
+		return cacheTree;
+	}
+
+	Future<void> _openCachedFile(BuildContext context, File file, int size) async {
+		final root = p.isWithin(AttachmentCache.offline.path, file.path) ? AttachmentCache.offline : AttachmentCache.temporary;
+		final imageboardKey = p.split(p.relative(file.path, from: root.path)).first;
+		final registry = ImageboardRegistry.instance;
+		final imageboard = registry.getImageboard(imageboardKey) ?? registry.imageboardsIncludingDev.tryFirst;
+		if (imageboard == null || !await file.exists()) {
+			if (context.mounted) {
+				await alert(context, 'File unavailable', file.path, selectable: true);
+			}
+			return;
+		}
+		if (!context.mounted) {
+			return;
+		}
+		final attachment = Attachment(
+			type: AttachmentType.fromFilename(file.basename),
+			board: '',
+			id: file.basenameWithoutExtension,
+			ext: file.extensionWithDot ?? '',
+			filename: file.basename,
+			url: file.uri.toString(),
+			thumbnailUrl: '',
+			md5: '',
+			width: null,
+			height: null,
+			sizeInBytes: size,
+			threadId: null
+		);
+		await showGalleryPretagged(
+			context: context,
+			attachments: [
+				TaggedAttachment(
+					attachment: attachment,
+					imageboard: imageboard,
+					semanticParentIds: [],
+					postId: 0
+				)
+			],
+			overrideSources: {
+				attachment: file.uri
+			},
+			allowScroll: false,
+			heroOtherEndIsBoxFitCover: false
+		);
+	}
+
+	Widget _buildCacheEntry(BuildContext context, String title, String path, Map<String, Map<String, int>> cacheTree) {
+		final children = cacheTree[path];
+		if (children == null) {
+			final file = File(path);
+			final size = cacheTree[file.parent.path]![file.basename]!;
+			return AdaptiveListTile(
+				title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+				subtitle: Text(formatFilesize(size)),
+				leading: const Icon(CupertinoIcons.doc, size: 20),
+				trailing: AdaptiveIconButton(
+					icon: const Icon(CupertinoIcons.info, size: 20),
+					onPressed: () => alert(context, title, path, selectable: true)
+				),
+				onTap: () => _openCachedFile(context, file, size)
+			);
+		}
+		final root = p.isWithin(AttachmentCache.offline.path, path) ? AttachmentCache.offline : AttachmentCache.temporary;
+		final relative = p.relative(path, from: root.path);
+		final threadState = p.split(relative).length == 3 ? Persistence.sharedThreadStateBox.get(relative) : null;
+		final imageboard = threadState?.imageboard;
+		return _CacheDisclosure(
+			key: PageStorageKey(path),
+			title: title,
+			subtitle: formatFilesize(children.values.fold<int>(0, (a, b) => a + b)),
+			trailing: threadState == null || imageboard == null ? null : AdaptiveIconButton(
+				icon: const Icon(CupertinoIcons.arrow_up_right_square, size: 20, semanticLabel: 'Open thread'),
+				onPressed: () async {
+					await openImageboardTarget(this.context, (imageboard, threadState.identifier.boardThreadOrPostIdentifier, null));
+					if (mounted) {
+						// Changing offline status moves the thread's files.
+						setState(() {
+							_cacheTree = _readCacheTree();
+						});
+					}
+				}
+			),
+			body: (context) => Column(
+				children: [
+					for (final child in children.keys.toList()..sort())
+						_buildCacheEntry(context, child, p.join(path, child), cacheTree)
+				]
+			)
+		);
+	}
+
+	@override
+	Widget build(BuildContext context) => AdaptiveScaffold(
+		bar: const AdaptiveBar(title: Text('Media cache')),
+		body: SafeArea(
+			child: FutureBuilder(
+				future: _cacheTree,
+				builder: (context, snapshot) {
+					if (snapshot.hasError) {
+						return Center(child: Text(snapshot.error.toString()));
+					}
+					final cacheTree = snapshot.data;
+					if (cacheTree == null) {
+						return const Center(child: CupertinoActivityIndicator());
+					}
+					if (cacheTree.isEmpty) {
+						return const Center(child: Text('No cached media'));
+					}
+					return ListView(
+						children: [
+							for (final (path, title) in [
+								(AttachmentCache.temporary.path, 'Temporary threads'),
+								(AttachmentCache.offline.path, 'Offline threads'),
+								(AttachmentCache.temporary.child(AttachmentCache.otherFolder), 'URL cache')
+							])
+								if (cacheTree.containsKey(path))
+									_buildCacheEntry(context, title, path, cacheTree)
+						]
+					);
+				}
+			)
+		)
+	);
+}
+
+class _CacheDisclosure extends StatefulWidget {
+	final String title;
+	final String subtitle;
+	final Widget? trailing;
+	final WidgetBuilder body;
+
+	const _CacheDisclosure({
+		required super.key,
+		required this.title,
+		required this.subtitle,
+		this.trailing,
+		required this.body
+	});
+
+	@override
+	createState() => _CacheDisclosureState();
+}
+
+class _CacheDisclosureState extends State<_CacheDisclosure> {
+	final _controller = ExpansibleController();
+
+	@override
+	void dispose() {
+		_controller.dispose();
+		super.dispose();
+	}
+
+	@override
+	Widget build(BuildContext context) {
+		return Expansible(
+			controller: _controller,
+			maintainState: false,
+			headerBuilder: (context, _) => Semantics(
+				expanded: _controller.isExpanded,
+				child: ColoredBox(
+					color: ChanceTheme.primaryColorOf(context).withValues(alpha: 0.12),
+					child: CupertinoInkwell(
+						onPressed: _controller.toggle,
+						padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+						child: Row(
+							children: [
+								const Icon(CupertinoIcons.folder, size: 20),
+								const SizedBox(width: 10),
+								Expanded(
+									child: Column(
+										crossAxisAlignment: CrossAxisAlignment.start,
+										children: [
+											Text(
+												widget.title,
+												maxLines: 1,
+												overflow: TextOverflow.ellipsis,
+												style: const TextStyle(fontWeight: FontWeight.w600)
+											),
+											Text(
+												widget.subtitle,
+												style: TextStyle(
+													fontSize: 12,
+													color: ChanceTheme.primaryColorWithBrightness50Of(context)
+												)
+											)
+										]
+									)
+								),
+								if (widget.trailing case final trailing?) trailing,
+								const SizedBox(width: 8),
+								Icon(_controller.isExpanded ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 17)
+							]
+						)
+					)
+				)
+			),
+			bodyBuilder: (context, _) => Padding(
+				padding: const EdgeInsetsDirectional.only(start: 20),
+				child: SizedBox(
+					width: double.infinity,
+					child: Builder(builder: widget.body)
+				)
 			)
 		);
 	}
@@ -680,6 +964,25 @@ final dataSettings = [
 			60: (null, '60 days'),
 			100000: (null, 'Never')
 		}
+	),
+	SliderSettingWidget(
+		description: 'Maximum temporary media cache size',
+		icon: CupertinoIcons.folder,
+		setting: const MappedSetting(
+			Settings.automaticCacheClearMBSetting,
+			FieldMappers.toDoubleAbs,
+			FieldMappers.toIntAbs
+		),
+		min: 64,
+		max: 8192,
+		step: 64,
+		deferWrite: true,
+		textFormatter: (mb) => formatFilesize(mb.round() * kMB),
+		enabledSetting: MappedSetting(
+			Settings.automaticCacheClearMBSetting,
+			(mb) => mb > 0,
+			(enabled) => Settings.instance.automaticCacheClearMB.abs() * (enabled ? 1 : -1)
+		)
 	),
 	PanelSettingWidget(
 		description: 'Cached media',

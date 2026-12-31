@@ -16,7 +16,7 @@ Future<void> reportBug(Object error, StackTrace stackTrace) async {
 	final attachmentPaths = <String>[];
 	if (ExtendedException.extract(error) case ExtendedException e) {
 		if (e.additionalFiles.isNotEmpty) {
-			final dir = await Persistence.temporaryDirectory.dir('bug_${DateTime.now().millisecondsSinceEpoch}').create(recursive: true);
+			final dir = await Persistence.createTemporaryDirectory();
 			for (final file in e.additionalFiles.entries) {
 				final f = await dir.file(file.key).writeAsBytes(file.value);
 				attachmentPaths.add(f.path);

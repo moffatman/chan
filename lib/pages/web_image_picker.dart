@@ -178,7 +178,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 			if (url.path.isNotEmpty || value.startsWith('https://')) {
 				// No downloading junk like "something.png"
 				try {
-					final file = await downloadToShareCache(context: context, url: url);
+					final file = await downloadTemporaryFile(context: context, url: url);
 					if (!mounted) {
 						return;
 					}
@@ -510,6 +510,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 											return;
 										}
 										mergeSort<_WebImageResult>(results, compare: (a, b) => a.top.compareTo(b.top));
+										final scansByUrl = <String, MediaScan>{};
 										makeGrid(BuildContext context, List<_WebImageResult> images) => GridView.builder(
 											gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
 												maxCrossAxisExtent: 150,
@@ -585,8 +586,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 												}
 												return GestureDetector(
 													onLongPress: wrapButtonCallback(context, () async {
-														final dir = Persistence.shareCacheDirectory.dir(DateTime.now().millisecondsSinceEpoch.toString());
-														await dir.create(recursive: true);
+														final dir = await Persistence.createTemporaryDirectory();
 														final bytes = await getData();
 														if (bytes == null) {
 															return;
@@ -594,7 +594,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 														final basename = isBase64 ? 'tmp' : FileBasename.get(Uri.parse(image.src).pathSegments.tryLast ?? 'tmp.bin');
 														final tmpFile = dir.file('tmp.bin');
 														await tmpFile.writeAsBytes(bytes);
-														final scan = await MediaScan.scan(tmpFile.uri, force: true);
+														final scan = scansByUrl[image.src] ??= await MediaScan.scan(tmpFile.uri, force: true);
 														final ext = '.${scan.guessExtension}';
 														final filename = '$basename$ext';
 														final file = dir.file(filename);
@@ -610,7 +610,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 															md5: await calculateMD5(file),
 															width: scan.width,
 															height: scan.height,
-															sizeInBytes: scan.sizeInBytes,
+															sizeInBytes: bytes.length,
 															threadId: null
 														);
 														if (!context.mounted) return;
@@ -629,7 +629,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 															try {
 																final bytes = await getData();
 																if (context.mounted && bytes != null) {
-																	Navigator.pop(context, bytes);
+																	Navigator.pop(context, (bytes, scansByUrl[image.src]));
 																}
 															}
 															catch (e, st) {
@@ -645,6 +645,8 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 																Expanded(
 																	child: image.isVideo ? MediaThumbnail(
 																		uri: Uri.parse(image.src),
+																		scan: scansByUrl[image.src],
+																		onScan: (scan) => scansByUrl[image.src] = scan,
 																		headers: headers,
 																		extraCookie: extraCookie
 																	) : imageWidget
@@ -664,7 +666,7 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 										final thumbnails = results.where((r) => r.visible1 && (noVisible2 || r.visible2) && r.width * r.height < 10201).toList();
 										final offscreen = results.where((r) => !(r.visible1 && (noVisible2 || r.visible2))).toList();
 										if (!context.mounted) return;
-										final pickedBytes = await Navigator.of(context).push<Uint8List>(TransparentRoute(
+										final picked = await Navigator.of(context).push<(Uint8List, MediaScan?)>(TransparentRoute(
 											builder: (context) => OverscrollModalPage(
 												child: Container(
 													width: double.infinity,
@@ -734,15 +736,18 @@ class _WebImagePickerPageState extends State<WebImagePickerPage> {
 												)
 											)
 										));
-										if (pickedBytes != null) {
-											String? ext = lookupMimeType('', headerBytes: pickedBytes)?.afterLast('/');
+										if (picked case (final bytes, final scan)) {
+											String? ext = lookupMimeType('', headerBytes: bytes)?.afterLast('/');
 											if (ext == 'jpeg') {
 												ext = 'jpg';
 											}
 											if (ext != null) {
-												final f = Persistence.temporaryDirectory.file('webpickercache/${DateTime.now().millisecondsSinceEpoch}.$ext');
+												final f = (await Persistence.createInboxDirectory()).file('${DateTime.now().millisecondsSinceEpoch}.$ext');
 												await f.create(recursive: true);
-												await f.writeAsBytes(pickedBytes, flush: true);
+												await f.writeAsBytes(bytes, flush: true);
+												if (scan != null) {
+													await MediaScan.cacheForFile(f, scan);
+												}
 												if (context.mounted) {
 													Navigator.of(context).pop(f);
 												}

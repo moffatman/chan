@@ -17,6 +17,7 @@ import 'package:chan/services/http_429_backoff.dart';
 import 'package:chan/services/http_rate_limit.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/interceptor.dart';
+import 'package:chan/services/media.dart';
 import 'package:chan/services/network_logging.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/request_fixup.dart';
@@ -1496,9 +1497,11 @@ class DraftPostFile {
 	bool overrideRandomizeFilenames;
 	@HiveField(3)
 	bool spoiler;
+	MediaScan? scan;
 
 	DraftPostFile({
 		required this.path,
+		this.scan,
 		this.overrideFilenameWithoutExtension,
 		this.overrideRandomizeFilenames = false,
 		this.spoiler = false
@@ -2283,7 +2286,7 @@ abstract class ImageboardSite extends ImageboardSiteArchive {
 	/// Get headers to use to download an Attachment
 	Map<String, String> getHeaders(Attachment attachment, [Uri? url]) {
 		return {
-			'user-agent': userAgent,
+			'user-agent': attachment.useRandomUseragent ? makeRandomUserAgent() : userAgent,
 			if (attachment.type.isVideo) ...{
 				'accept': 'video/*',
 				...videoHeaders
@@ -2388,10 +2391,7 @@ abstract class ImageboardSite extends ImageboardSiteArchive {
 			if (opAttachment != null) {
 				final url = Uri.parse(opAttachment.url);
 				final response = await client.head(opAttachment.url, options: Options(
-					headers: {
-						...getHeaders(opAttachment),
-						if (opAttachment.useRandomUseragent) 'user-agent': makeRandomUserAgent()
-					},
+					headers: getHeaders(opAttachment),
 					followRedirects: false,
 					validateStatus: (_) => true,
 					extra: {

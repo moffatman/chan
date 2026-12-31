@@ -615,6 +615,7 @@ class SliderSettingWidget extends StandardImmutableSettingWidget<double> {
 	final double min;
 	final double step;
 	final double max;
+	final bool deferWrite;
 	final String Function(double)? textFormatter;
 	final Widget Function(double)? widgetFormatter;
 	final ImmutableSetting<bool>? enabledSetting;
@@ -628,6 +629,7 @@ class SliderSettingWidget extends StandardImmutableSettingWidget<double> {
 		required this.min,
 		required this.step,
 		required this.max,
+		this.deferWrite = false,
 		this.textFormatter,
 		this.widgetFormatter,
 		this.enabledSetting,
@@ -641,72 +643,77 @@ class SliderSettingWidget extends StandardImmutableSettingWidget<double> {
 		final textFormatter = this.textFormatter;
 		final widgetFormatter = this.widgetFormatter;
 		final enabled = enabledSetting?.watch(context);
-		final value = setting.watch(context);
+		double value = setting.watch(context);
 		final divisions = ((max - min) / step).round();
-		return Padding(
-			padding: const EdgeInsets.symmetric(vertical: 8),
-			child: Column(
-				mainAxisSize: MainAxisSize.min,
-				children: [
-					Row(
-						crossAxisAlignment: CrossAxisAlignment.center,
-						children: [
-							_makeIcon(),
-							Expanded(
-								child: Text.rich(
-									TextSpan(
-										children: [
-											TextSpan(text: description),
-											if (enabled != null) const TextSpan(text: '\n')
-											else if (textFormatter != null) const TextSpan(text: ': '),
-											if (textFormatter != null) TextSpan(text: textFormatter(value), style: TextStyle(
-												color: (enabled == false) ? ChanceTheme.primaryColorWithBrightness50Of(context) : ChanceTheme.primaryColorWithBrightness80Of(context),
-												fontFeatures: const [ui.FontFeature.tabularFigures()]
-											))
-										]
+		return StatefulBuilder(
+			builder: (context, setState) => Padding(
+				padding: const EdgeInsets.symmetric(vertical: 8),
+				child: Column(
+					mainAxisSize: MainAxisSize.min,
+					children: [
+						Row(
+							crossAxisAlignment: CrossAxisAlignment.center,
+							children: [
+								_makeIcon(),
+								Expanded(
+									child: Text.rich(
+										TextSpan(
+											children: [
+												TextSpan(text: description),
+												if (enabled != null) const TextSpan(text: '\n')
+												else if (textFormatter != null) const TextSpan(text: ': '),
+												if (textFormatter != null) TextSpan(text: textFormatter(value), style: TextStyle(
+													color: (enabled == false) ? ChanceTheme.primaryColorWithBrightness50Of(context) : ChanceTheme.primaryColorWithBrightness80Of(context),
+													fontFeatures: const [ui.FontFeature.tabularFigures()]
+												))
+											]
+										)
 									)
-								)
-							),
-							_makeSyncButton(setting.syncPaths),
-							_makeHelpButton(context),
-							if (widgetFormatter != null) widgetFormatter(value),
-							if (divisions >= 100 || (divisions >= 50 && step == 1)) ...[
-								AdaptiveIconButton(
-									padding: EdgeInsets.zero,
-									onPressed: value <= min ? null : () {
-										setting.write(context, value - step);
-									},
-									icon: const Icon(CupertinoIcons.minus)
 								),
-								AdaptiveIconButton(
-									padding: EdgeInsets.zero,
-									onPressed: value >= max ? null : () {
-										setting.write(context, value + step);
-									},
-									icon: const Icon(CupertinoIcons.plus)
+								_makeSyncButton(setting.syncPaths),
+								_makeHelpButton(context),
+								if (widgetFormatter != null) widgetFormatter(value),
+								if (divisions >= 100 || (divisions >= 50 && step == 1)) ...[
+									AdaptiveIconButton(
+										padding: EdgeInsets.zero,
+										onPressed: enabled == false || value <= min ? null : () {
+											setting.write(context, value - step);
+										},
+										icon: const Icon(CupertinoIcons.minus)
+									),
+									AdaptiveIconButton(
+										padding: EdgeInsets.zero,
+										onPressed: enabled == false || value >= max ? null : () {
+											setting.write(context, value + step);
+										},
+										icon: const Icon(CupertinoIcons.plus)
+									)
+								],
+								if (enabled != null) AdaptiveSwitch(
+									value: enabled,
+									onChanged: (v) => enabledSetting?.write(context, v)
+								),
+							]
+						),
+						const SizedBox(height: 16),
+						Padding(
+							padding: const EdgeInsets.symmetric(horizontal: 16),
+							child: Opacity(
+								opacity: enabled == false ? 0.5 : 1,
+								child: Slider.adaptive(
+									min: min,
+									max: max,
+									divisions: divisions,
+									value: value,
+									onChanged: enabled == false ? null : (deferWrite ? (v) => setState(() {
+										value = v;
+									}) : makeWriter(context)),
+									onChangeEnd: enabled == false || !deferWrite ? null : makeWriter(context)
 								)
-							],
-							if (enabled != null) AdaptiveSwitch(
-								value: enabled,
-								onChanged: (v) => enabledSetting?.write(context, v)
-							),
-						]
-					),
-					const SizedBox(height: 16),
-					Padding(
-						padding: const EdgeInsets.symmetric(horizontal: 16),
-						child: Opacity(
-							opacity: enabled == false ? 0.5 : 1,
-							child: Slider.adaptive(
-								min: min,
-								max: max,
-								divisions: divisions,
-								value: value,
-								onChanged: enabled == false ? null : makeWriter(context)
 							)
 						)
-					)
-				]
+					]
+				)
 			)
 		);
 	}
@@ -716,6 +723,7 @@ class SliderSettingWidget extends StandardImmutableSettingWidget<double> {
 	bool operator == (Object other) =>
 		identical(this, other) ||
 		other is SliderSettingWidget &&
+		other.deferWrite == deferWrite &&
 		other.icon == icon &&
 		other.iconBuilder == iconBuilder &&
 		other.description == description &&
@@ -732,7 +740,7 @@ class SliderSettingWidget extends StandardImmutableSettingWidget<double> {
 		other.enabledSetting == enabledSetting;
 	
 	@override
-	int get hashCode => Object.hash(icon, iconBuilder, description, setting, helpText, helpTextBuilder, disabled, subsetting, min, step, max, textFormatter, widgetFormatter, enabledSetting);
+	int get hashCode => Object.hash(icon, iconBuilder, description, setting, helpText, helpTextBuilder, disabled, subsetting, min, step, max, textFormatter, widgetFormatter, enabledSetting, deferWrite);
 }
 
 class NullableSliderSettingWidget extends StandardImmutableSettingWidget<double?> {

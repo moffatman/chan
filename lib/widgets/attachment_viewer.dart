@@ -12,6 +12,7 @@ import 'package:chan/services/http_429_backoff.dart';
 import 'package:chan/services/imageboard.dart';
 import 'package:chan/services/launch_url_externally.dart';
 import 'package:chan/services/media.dart';
+import 'package:chan/services/attachment_image_provider.dart';
 import 'package:chan/services/network_image_provider.dart';
 import 'package:chan/services/persistence.dart';
 import 'package:chan/services/report_bug.dart';
@@ -277,6 +278,7 @@ class AttachmentViewerController extends ChangeNotifier {
 	final Imageboard imageboard;
 	ImageboardSite get site => imageboard.site;
 	final Uri? overrideSource;
+	final bool checkImageCache;
 	final String? overrideFilename;
 	final VoidCallback? onDownloaded;
 
@@ -287,10 +289,14 @@ class AttachmentViewerController extends ChangeNotifier {
 	VideoController? _videoPlayerController;
 	bool _hasAudio = false;
 	Uri? _goodImageSource;
+	Attachment? _goodAttachment;
 	File? _cachedFile;
+	late final imageTarget = AttachmentCache.target(imageboard.key, attachment);
+	CacheTarget? get _videoTarget => AttachmentCache.initialized ? imageTarget : null;
 	bool _isPrimary = false;
-	StreamingMP4Conversion? _ongoingConversion;
-	final _conversionDisposers = <VoidCallback>[];
+	StreamingMP4Conversion? _conversion;
+	CachingDownload? _videoDownload;
+	CachingDownload? _audioDownload;
 	bool _checkArchives = false;
 	final _showLoadingProgress = ValueNotifier<bool>(false);
 	_LongPressMode? _longPressMode;
@@ -306,7 +312,6 @@ class AttachmentViewerController extends ChangeNotifier {
 	bool _isDownloaded;
 	Offset? _doubleTapDragAnchor;
 	bool _loadingProgressHideScheduled = false;
-	bool? _useRandomUserAgent;
 	ValueListenable<double?> _videoLoadingProgress = ValueNotifier(null);
 	final _lock = Mutex();
 	bool _hideVideoPlayerController = false;
@@ -398,6 +403,7 @@ class AttachmentViewerController extends ChangeNotifier {
 		this.redrawGestureListenable,
 		required this.imageboard,
 		this.overrideSource,
+		this.checkImageCache = true,
 		this.overrideFilename,
 		Uri? initialGoodSource,
 		this.onDownloaded,
@@ -411,10 +417,10 @@ class AttachmentViewerController extends ChangeNotifier {
 		_isFullResolution = initialGoodSource != null;
 		// check *other* archives, this is supposed to be archived, but it refers to original site image server
 		_checkArchives = this.thread?.archiveName != null && Uri.tryParse(attachment.url)?.host == imageboard.site.imageUrl;
-		if (attachment.type == AttachmentType.image && attachment.soundSource == null) {
-			getCachedImageFile(attachment.url.toString()).then((file) {
+		if (checkImageCache && overrideSource == null && _isReallyImage) {
+			AttachmentCache.find(imageTarget).then((file) {
 				if (file != null && _cachedFile == null && !_isDisposed) {
-					_goodImageSource = Uri.parse(attachment.url);
+					_goodImageSource = file.uri;
 					_isFullResolution = true;
 					_onCacheCompleted(file);
 				}
@@ -537,20 +543,26 @@ class AttachmentViewerController extends ChangeNotifier {
 		await videoPlayerController?.player.seek(Duration.zero);
 	}
 
-	Map<String, String> getHeaders(Uri url) {
-		return {
-			...site.getHeaders(attachment, url),
-			if (_useRandomUserAgent ?? attachment.useRandomUseragent) 'user-agent': makeRandomUserAgent(),
-		};
+	AttachmentImageProvider imageProvider(Uri source, {RequestPriority priority = RequestPriority.cosmetic}) {
+		return AttachmentImageProvider(
+			_goodAttachment ?? attachment,
+			site,
+			source: source,
+			priority: priority
+		);
 	}
+
+	Map<String, String> getHeaders(Uri url) => site.getHeaders(_goodAttachment ?? attachment, url);
 
 	Future<Uri> _getGoodSource({required RequestPriority priority, bool force = false}) async {
 		if (overrideSource != null) {
 			return overrideSource!;
 		}
-		final alreadyCached = await AttachmentCache.optimisticallyFindFile(attachment);
-		if (!force && alreadyCached != null) {
-			return alreadyCached.uri;
+		if (!force && (checkImageCache || !_isReallyImage)) {
+			final alreadyCached = await AttachmentCache.find(imageTarget);
+			if (alreadyCached != null) {
+				return alreadyCached.uri;
+			}
 		}
 		final attachmentUrl = Uri.parse(attachment.url);
 		if ((!_checkArchives && attachmentUrl.host == site.imageUrl) || site.archives.isEmpty) {
@@ -568,11 +580,10 @@ class AttachmentViewerController extends ChangeNotifier {
 				if (newAttachment == null) {
 					throw AttachmentNotFoundException(attachment);
 				}
-				_useRandomUserAgent = newAttachment.useRandomUseragent;
 				final check = await site.client.head(newAttachment.url.toString(), options: Options(
 					validateStatus: (_) => true,
 					followRedirects: false,
-					headers: getHeaders(Uri.parse(newAttachment.url)),
+					headers: site.getHeaders(newAttachment),
 					extra: {
 						kPriority: priority
 					}
@@ -589,11 +600,8 @@ class AttachmentViewerController extends ChangeNotifier {
 			}, priority: priority);
 			final goodAttachment = archivedThread.posts.expand((p) => p.attachments).tryFirstWhere((a) => a.id == attachment.id)
 				?? archivedThread.posts.expand((p) => p.attachments).tryFirstWhere((a) => a.filename == attachment.filename && a.id.contains(attachment.id))!;
-			_useRandomUserAgent = goodAttachment.useRandomUseragent;
+			_goodAttachment = goodAttachment;
 			return redirectUrls[goodAttachment.url] ?? Uri.parse(goodAttachment.url);
-		}
-		else {
-			_useRandomUserAgent = null;
 		}
 		Response result = await site.client.requestUri(attachmentUrl, options: Options(
 			method: attachmentUrl.path.endsWith('.m3u8') ? 'GET' : 'HEAD',
@@ -663,14 +671,29 @@ class AttachmentViewerController extends ChangeNotifier {
 	Future<void> _goToThumbnail() async {
 		_isFullResolution = false;
 		_showLoadingProgress.value = false;
-		final controller = videoPlayerController;
-		_videoPlayerController = null;
-		VideoServer.instance.interruptEarlyDownloadFromUri(_goodImageSource);
+		VideoServer.instance.interruptEarlyDownloadFromUri(_goodImageSource, target: _videoTarget);
 		_goodImageSource = null;
+		_goodAttachment = null;
 		notifyListeners();
-		if (controller != null) {
-			await controller.player.pause();
-			await _lock.protect(controller.player.dispose);
+		await _lock.protect(_stopPlayback);
+	}
+
+	Future<void> _stopPlayback() async {
+		final player = _videoPlayerController?.player;
+		_videoPlayerController = null;
+		final conversion = _conversion;
+		_conversion = null;
+		final videoDownload = _videoDownload;
+		_videoDownload = null;
+		final audioDownload = _audioDownload;
+		_audioDownload = null;
+		try {
+			await player?.dispose();
+		}
+		finally {
+			await conversion?.dispose();
+			unawaited(videoDownload?.dispose());
+			unawaited(audioDownload?.dispose());
 		}
 	}
 
@@ -687,26 +710,22 @@ class AttachmentViewerController extends ChangeNotifier {
 			return;
 		}
 		final isReloadOfFailed = error != null;
-		if (attachment.type == AttachmentType.image && goodImageSource != null && !force) {
-			final file = await getCachedImageFile(goodImageSource.toString());
-			if (file != null && _cachedFile?.path != file.path) {
-				_onCacheCompleted(file);
+		if (_isReallyImage && goodImageSource != null && !force && await _cachedFile?.exists() == true) {
+			return;
+		}
+		if (attachment.usesVideoPlayer && videoPlayerController != null && !force) {
+			return;
+		}
+		if (_videoPlayerController != null || _conversion != null || _videoDownload != null || _audioDownload != null) {
+			await _stopPlayback();
+			if (_isDisposed) {
+				return;
 			}
-			return;
-		}
-		if (attachment.usesVideoPlayer && ((videoPlayerController != null && !force) || _ongoingConversion != null)) {
-			return;
-		}
-		if (force && cacheCompleted) {
-			await _cachedFile?.delete();
-			_cachedFile = null;
-			notifyListeners();
 		}
 		final settings = Settings.instance;
 		_error = null;
 		_goodImageSource = null;
-		_videoPlayerController?.player.dispose();
-		_videoPlayerController = null;
+		_goodAttachment = null;
 		_hideVideoPlayerController = true;
 		_cachedFile = null;
 		_isFullResolution = true;
@@ -718,39 +737,53 @@ class AttachmentViewerController extends ChangeNotifier {
 			_showLoadingProgress.value = true;
 		});
 		try {
-			(Uri, Map<String, String>, String)? soundSource = switch (attachment.soundSource) {
-				Uri url => (url, getHeaders(url), site.getExtraCookie(url)),
-				_ => null
-			};
-			if (soundSource != null) {
+			_soundSourceFailed = false;
+			CacheTarget? conversionTarget;
+			File? converted;
+			if (attachment.usesVideoPlayer && overrideSource == null) {
+				conversionTarget = StreamingMP4Conversion.target(imageboard.key, attachment);
+				if (!force && conversionTarget != null) {
+					converted = await AttachmentCache.find(conversionTarget);
+				}
+			}
+			SoundSource? soundSource;
+			final soundUrl = attachment.soundSource;
+			if (soundUrl != null && converted == null) {
 				try {
 					final currentBytes = ValueNotifier<int>(0);
 					_soundSourceDownload = (
 						currentBytes: currentBytes,
 						totalBytes: null,
-						uri: soundSource.$1
+						uri: soundUrl
 					);
-					final soundFile = await VideoServer.instance.cachingDownload(
+					final download = await VideoServer.instance.startCachingDownload(
 						client: imageboard.site.client,
-						headers: soundSource.$2,
-						uri: soundSource.$1,
+						headers: getHeaders(soundUrl),
+						uri: soundUrl,
 						interruptible: true,
 						force: force,
 						onProgressChanged: (current, total) {
+							if (_isDisposed) return;
 							currentBytes.value = current;
-							if (_soundSourceDownload == null && !_isDisposed) {
+							if (_soundSourceDownload?.totalBytes != total) {
 								_soundSourceDownload = (
 									currentBytes: currentBytes,
 									totalBytes: total,
-									uri: soundSource!.$1
+									uri: soundUrl
 								);
 								notifyListeners();
 							}
 						}
 					);
+					if (_isDisposed) {
+						await download.dispose();
+						return;
+					}
+					_audioDownload = download;
+					final soundFile = await download.complete;
 					if (_isDisposed) return;
-					await MediaScan.scan(soundFile.uri); // Validate file
-					soundSource = (soundFile.uri, {}, '');
+					final scan = await MediaScan.scan(soundFile.uri); // Validate file
+					soundSource = (file: soundFile, duration: scan.duration);
 				}
 				catch (e) {
 					if (context.mounted) {
@@ -761,7 +794,6 @@ class AttachmentViewerController extends ChangeNotifier {
 						);
 					}
 					_soundSourceFailed = true;
-					soundSource = null;
 				}
 				finally {
 					_soundSourceDownload?.currentBytes.dispose();
@@ -772,62 +804,40 @@ class AttachmentViewerController extends ChangeNotifier {
 				}
 			}
 			final startTime = DateTime.now();
-			if (soundSource == null && attachment.type == AttachmentType.image) {
-				final url = _goodImageSource = await _getGoodSource(priority: priority, force: force);
-				if (force) {
-					await clearDiskCachedImage(url.toString());
-				}
+			final url = _goodImageSource = converted?.uri ?? await _getGoodSource(priority: priority, force: force);
+			if (converted == null && soundSource == null && attachment.type == AttachmentType.image) {
 				_recordUrlTime(url, attachment.type, DateTime.now().difference(startTime));
 				if (url.scheme == 'file') {
-					_onCacheCompleted(File(url.toFilePath()));
+					_onCacheCompleted(File.fromUri(url));
 				}
 				if (_isDisposed) return;
 				notifyListeners();
-				if (background && attachment.type == AttachmentType.image) {
-					final completer = Completer<void>();
-					precacheImage(CNetworkImageProvider(
-						url.toString(),
-						client: site.client,
-						priority: priority,
-						cache: true,
-						headers: getHeaders(url)
-					), ImageboardRegistry.instance.context!, onError: completer.completeError).then((_) {
-						// This is called after both failure and success
-						if (!completer.isCompleted) {
-							completer.complete();
-						}
-					});
-					await completer.future;
-					final file = await getCachedImageFile(url.toString());
-					if (file != null && _cachedFile?.path != file.path) {
-						_onCacheCompleted(file);
-					}
+				if ((background || force) && url.scheme != 'file') {
+					final file = await imageProvider(url, priority: priority).ensureFile(refresh: force);
+					_goodImageSource = file.uri;
+					_onCacheCompleted(file);
 				}
 			}
-			else if (soundSource != null || attachment.type.usesVideoPlayer) {
-				final url = _goodImageSource = await _getGoodSource(priority: priority, force: force);
-				if (force) {
-					await VideoServer.instance.interruptOngoingDownloadFromUri(url);
-					await VideoServer.instance.cleanupCachedDownloadTreeFromUri(url);
-				}
+			else {
 				bool transcode = false;
 				if (attachment.type == AttachmentType.webm && url.path.endsWith('.webm')) {
 					transcode |= Settings.featureWebmTranscodingForPlayback && settings.webmTranscoding == WebmTranscodingSetting.always;
 				}
 				transcode |= url.path.endsWith('.m3u8');
 				transcode |= soundSource != null;
+				MediaScan? inputScan;
 				if (!transcode && Settings.featureWebmTranscodingForPlayback && settings.webmTranscoding == WebmTranscodingSetting.vp9 && attachment.type == AttachmentType.webm) {
-					final scan = await MediaScan.scan(url, headers: getHeaders(url), extraCookie: site.getExtraCookie(url), deduplicateCookie: site.requiresCookieDeduplication);
+					inputScan = await MediaScan.scan(url, headers: getHeaders(url), extraCookie: site.getExtraCookie(url), deduplicateCookie: site.requiresCookieDeduplication, force: force);
 					if (_isDisposed) {
 						return;
 					}
-					transcode |= scan.codec == 'vp9';
+					transcode |= inputScan.codec == 'vp9';
 				}
 				if (!transcode) {
 					if (url.scheme == 'file') {
-						final scan = await MediaScan.scan(url);
+						final scan = inputScan ?? await MediaScan.scan(url, force: force);
 						_hasAudio = scan.hasAudio;
-						final file = File(url.toStringFFMPEG());
+						final file = File.fromUri(url);
 						if (isPrimary || !background) {
 							await (await _ensureController()).player.open(Media(file.path), play: false);
 						}
@@ -835,7 +845,8 @@ class AttachmentViewerController extends ChangeNotifier {
 					}
 					else {
 						final progressNotifier = ValueNotifier<double?>(null);
-						final hash = await VideoServer.instance.startCachingDownload(
+						final download = await VideoServer.instance.startCachingDownload(
+							target: _videoTarget,
 							client: imageboard.site.client,
 							priority: priority,
 							uri: url,
@@ -847,14 +858,15 @@ class AttachmentViewerController extends ChangeNotifier {
 							force: force,
 							interruptible: attachment.thumbnailUrl.isEmpty
 						);
-						_conversionDisposers.add(() {
-							VideoServer.instance.interruptOngoingDownloadFromUri(url);
-						});
-						if (_isDisposed) return;
+						if (_isDisposed) {
+							await download.dispose();
+							return;
+						}
+						_videoDownload = download;
 						_videoLoadingProgress = progressNotifier;
 						notifyListeners();
-						final proxiedUrl = VideoServer.instance.getUri(hash);
-						final scan = await MediaScan.scan(proxiedUrl);
+						final proxiedUrl = download.url;
+						final scan = inputScan ?? await MediaScan.scan(proxiedUrl, force: force);
 						if (_isDisposed) {
 							return;
 						}
@@ -864,13 +876,12 @@ class AttachmentViewerController extends ChangeNotifier {
 						}
 						else {
 							// This is a preload or something, wait for the download to finish
-							await VideoServer.instance.getFutureFile(hash);
+							await download.complete;
 						}
 					}
 				}
 				else {
-					_ongoingConversion?.cancelIfActive();
-					_ongoingConversion = StreamingMP4Conversion(
+					final conversion = _conversion = StreamingMP4Conversion(
 						imageboard.site.client,
 						url,
 						headers: getHeaders(url),
@@ -878,10 +889,13 @@ class AttachmentViewerController extends ChangeNotifier {
 						deduplicateCookie: site.requiresCookieDeduplication,
 						soundSource: soundSource
 					);
-					final result = await _ongoingConversion!.start(force: force);
+					final result = await conversion.start(
+						attachment,
+						target: _soundSourceFailed ? null : conversionTarget,
+						inputScan: inputScan,
+						force: force
+					);
 					if (_isDisposed) return;
-					_conversionDisposers.add(_ongoingConversion!.dispose);
-					_ongoingConversion = null;
 					_hasAudio = result.hasAudio;
 					if (result is StreamingMP4ConvertedFile) {
 						if (isPrimary || !background) {
@@ -894,17 +908,16 @@ class AttachmentViewerController extends ChangeNotifier {
 							await (await _ensureController()).player.open(Media(result.hlsStream.toString()), play: false);
 						}
 						_videoLoadingProgress = result.progress;
-						result.mp4File.then((mp4File) async {
+						final conversionComplete = result.mp4File.then((mp4File) {
 							if (_isDisposed) {
 								return;
 							}
 							_videoLoadingProgress = ValueNotifier(null);
 							_onCacheCompleted(mp4File);
-							notifyListeners();
 						});
 						if (!isPrimary && background) {
 							// Wait for full conversion during preload
-							await result.mp4File;
+							await conversionComplete;
 						}
 					}
 					else if (result is StreamingMP4ConvertingFile) {
@@ -917,12 +930,12 @@ class AttachmentViewerController extends ChangeNotifier {
 						if (isPrimary || !background) {
 							await (await _ensureController()).player.open(Media(mp4File.path), play: false);
 						}
-						if (_isDisposed) {
-							return;
-						}
 						_videoLoadingProgress = ValueNotifier(null);
-						_onCacheCompleted(mp4File);
-						notifyListeners();
+						_onCacheCompleted(mp4File, notify: false);
+					}
+					if (_videoPlayerController == null && !_soundSourceFailed && conversionTarget != null && AttachmentCache.initialized) {
+						await conversion.dispose();
+						_conversion = null;
 					}
 				}
 				if (_isDisposed) return;
@@ -1012,22 +1025,72 @@ class AttachmentViewerController extends ChangeNotifier {
 				rethrow;
 			}
 		}
-		finally {
-			_ongoingConversion = null;
-		}
 	});
 
 	Future<void> loadFullAttachment() => _loadFullAttachment(false);
 
 	Future<void> reloadFullAttachment() => _loadFullAttachment(false, force: true);
 
-	Future<void> preloadFullAttachment() => _loadFullAttachment(true);
+	ExtendedFileImageProvider _fileImage(File file) => ExtendedFileImageProvider(file, imageCacheName: attachment.id);
+
+	Future<void> preloadFullAttachment({bool decodeImage = false}) async {
+		await _loadFullAttachment(true);
+		final file = _cachedFile;
+		if (decodeImage && file != null && _isReallyImage && !_isDisposed && context.mounted) {
+			await precacheImage(_fileImage(file), context);
+		}
+	}
+
+	static Future<void> preloadThreadAttachment({
+		required BuildContext context,
+		required Imageboard imageboard,
+		required Attachment attachment,
+		required bool full,
+		required bool thumbnail
+	}) async {
+		final controller = AttachmentViewerController(
+			context: context,
+			attachment: attachment,
+			checkImageCache: false,
+			imageboard: imageboard
+		);
+		try {
+			await Future.wait([
+				if (full)
+					controller.preloadFullAttachment(),
+				if (thumbnail)
+					controller._preloadThumbnail()
+			]);
+		}
+		finally {
+			controller.dispose();
+		}
+	}
+
+	Future<void> _preloadThumbnail() async {
+		final url = attachment.thumbnailUrl;
+		final uri = Uri.parse(url);
+		if (url == attachment.url) {
+			await imageProvider(uri).ensureFile();
+			return;
+		}
+		await CNetworkImageProvider(
+			url,
+			cache: true,
+			client: site.client,
+			onCacheMiss: (file) => AttachmentCache.restoreThumbnail(imageboard.key, attachment, file),
+			headers: getHeaders(uri),
+			priority: RequestPriority.functional
+		).getNetworkImageData();
+		await AttachmentCache.storeOfflineThumbnail(imageboard.key, attachment);
+	}
 
 	void _onCacheCompleted(File file, {bool notify = true}) {
-		_cachedFile = file;
-		attachment.sizeInBytes ??= file.statSync().size;
-		AttachmentCache.onCached(attachment, this);
 		if (_isDisposed) return;
+		_cachedFile = file;
+		if (attachment.soundSource == null) {
+			attachment.sizeInBytes ??= file.statSync().size;
+		}
 		_scheduleHidingOfLoadingProgress();
 		if (notify) {
 			notifyListeners();
@@ -1129,40 +1192,26 @@ class AttachmentViewerController extends ChangeNotifier {
 
 	File getFile() {
 		if (overrideSource?.isScheme('file') ?? false) {
-			return File(overrideSource!.toFilePath());
+			return File.fromUri(overrideSource!);
 		}
-		else if (_cachedFile != null) {
+		if (_cachedFile != null) {
 			return _cachedFile!;
 		}
-		else {
-			throw Exception('No file available');
-		}
+		throw Exception('No file available');
 	}
 
 	String get cacheExt {
-		final cached = _cachedFile;
-		if (cached != null) {
-			final basename = cached.basename;
-			final parts = basename.split('.');
-			if (parts.length > 1) {
-				return '.${parts.last}';
-			}
+		if (canShare) {
+			return getFile().extensionWithDot ?? attachment.ext;
 		}
 		return attachment.ext;
 	}
 
 	String _downloadExt(bool convertForCompatibility) {
-		if ((convertForCompatibility || cacheExt == '.mp4') && attachment.type == AttachmentType.webm) {
+		if (convertForCompatibility && cacheExt == '.webm') {
 			return '.mp4';
 		}
-		if (attachment.soundSource != null && !_soundSourceFailed) {
-			// Whatever the input type, it is combined with sound now
-			if (convertForCompatibility) {
-				return '.mp4';
-			}
-			return Platform.isAndroid ? '.webm': '.mp4';
-		}
-		return attachment.ext;
+		return cacheExt;
 	}
 
 	String _downloadFilename(bool convertForCompatibility) {
@@ -1199,8 +1248,8 @@ class AttachmentViewerController extends ChangeNotifier {
 				}
 			}, cancellable: true, hideable: true);
 		}
-		await Persistence.shareCacheDirectory.create(recursive: true);
-		return await file.copy(Persistence.shareCacheDirectory.child(newFilename));
+		final dir = await Persistence.createTemporaryDirectory();
+		return await file.copy(dir.child(FileBasename.get(newFilename)));
 	}
 
 	Future<void> share(Rect? sharePosition) async {
@@ -1250,7 +1299,7 @@ class AttachmentViewerController extends ChangeNotifier {
 	}
 
 	Future<void> translate() async {
-		final rawBlocks = await recognizeText(_cachedFile!);
+		final rawBlocks = await recognizeText(getFile());
 		final translated = await batchTranslate(rawBlocks.map((r) => r.text).toList(), toLanguage: Settings.instance.translationTargetLanguage, interactive: true);
 		_textBlocks = rawBlocks.asMap().entries.map((e) => (
 			text: e.key >= translated.length ? 'Nothing for ${e.key} (${translated.length}' : translated[e.key],
@@ -1380,18 +1429,16 @@ class AttachmentViewerController extends ChangeNotifier {
 	void dispose() {
 		_isDisposed = true;
 		super.dispose();
-		for (final disposer in _conversionDisposers) {
-			disposer();
-		}
 		Wakelock.release(this);
 		_showLoadingProgress.dispose();
-		_videoPlayerController?.player.pause().then((_) => videoPlayerController?.player.dispose());
+		unawaited(_stopPlayback());
 		_longPressFactor.dispose();
 		_longPressEdgeFactor.dispose();
 		_videoControllers.remove(this);
-		_ongoingConversion?.cancelIfActive();
 		_playerErrorStream.close();
-		VideoServer.instance.interruptEarlyDownloadFromUri(_goodImageSource);
+		if (_goodImageSource case final url? when attachment.usesVideoPlayer) {
+			VideoServer.instance.interruptOngoingDownloadFromUri(url, target: _videoTarget);
+		}
 		final downloadingSoundUri = _soundSourceDownload?.uri;
 		if (downloadingSoundUri != null) {
 			VideoServer.instance.interruptOngoingDownloadFromUri(downloadingSoundUri);
@@ -1787,17 +1834,25 @@ class AttachmentViewer extends StatelessWidget {
 				)
 			);
 		}
-		ImageProvider image = CNetworkImageProvider(
-			source.toString(),
-			client: controller.site.client,
-			cache: true,
-			priority: controller.isPrimary ? RequestPriority.interactive : RequestPriority.functional,
-			headers: controller.getHeaders(source)
-		);
+		final isThumbnail = source.toString() == attachment.thumbnailUrl && attachment.thumbnailUrl != attachment.url;
+		ImageProvider image;
 		if (source.scheme == 'file') {
-			image = ExtendedFileImageProvider(
-				File(source.toStringFFMPEG()),
-				imageCacheName: attachment.id
+			image = controller._fileImage(File.fromUri(source));
+		}
+		else if (isThumbnail) {
+			image = CNetworkImageProvider(
+				attachment.thumbnailUrl,
+				cache: true,
+				client: controller.site.client,
+				onCacheMiss: (file) => AttachmentCache.restoreThumbnail(controller.imageboard.key, attachment, file),
+				priority: controller.isPrimary ? RequestPriority.interactive : RequestPriority.functional,
+				headers: controller.getHeaders(source)
+			);
+		}
+		else {
+			image = controller.imageProvider(
+				source,
+				priority: controller.isPrimary ? RequestPriority.interactive : RequestPriority.functional
 			);
 		}
 		if (maxWidth != null) {
@@ -1879,18 +1934,20 @@ class AttachmentViewer extends StatelessWidget {
 							}
 							else {
 								final image = loadstate.extendedImageInfo?.image;
-								if (source.toString() == attachment.thumbnailUrl) {
+								if (isThumbnail) {
 									controller._thumbnail = image;
 								}
 								final progress = loadstate.loadingProgress;
 								if (progress == null && image != null && image != controller._thumbnail) {
 									loadingValue = 1;
 									tryUpdatingAttachment();
-									getCachedImageFile(source.toString()).then((file) {
-										if (file != null) {
-											controller._onCacheCompleted(file);
-										}
-									});
+									if (source.scheme != 'file') {
+										AttachmentCache.find(controller.imageTarget).then((file) {
+											if (file != null) {
+												controller._onCacheCompleted(file);
+											}
+										});
+									}
 								}
 								else {
 									loadingValue = switch (loadstate.loadingProgress) {
@@ -1960,7 +2017,7 @@ class AttachmentViewer extends StatelessWidget {
 							// But the fakeAttachment will be new, need to re-fill its fields
 							controller.cacheCompleted
 							&& loadstate.extendedImageLoadState == LoadState.completed
-							&& source.toString() != attachment.thumbnailUrl
+							&& !isThumbnail
 						) {
 							tryUpdatingAttachment();
 						}

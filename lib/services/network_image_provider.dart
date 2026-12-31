@@ -13,22 +13,19 @@ class CNetworkImageProvider extends ExtendedNetworkImageProvider {
 	final Dio? client;
 	final RequestPriority priority;
 	final String extraCookie;
-	final VoidCallback? afterFirstLoad;
+	final Future<bool> Function(File)? onCacheMiss;
 
   CNetworkImageProvider(super.url, {
 		required this.client,
 		super.cache,
 		super.headers,
 		this.extraCookie = '',
-		this.afterFirstLoad,
+		this.onCacheMiss,
 		this.priority = RequestPriority.cosmetic
 	});
 
 	@override
-	void didWriteCache() {
-		super.didWriteCache();
-		afterFirstLoad?.call();
-	}
+	Future<bool> restoreCacheFile(File file) => onCacheMiss?.call(file) ?? super.restoreCacheFile(file);
 
 	@override
 	Future<Uint8List?> loadNetwork(

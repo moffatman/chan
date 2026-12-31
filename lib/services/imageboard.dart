@@ -679,9 +679,11 @@ class ImageboardRegistry extends ChangeNotifier {
 					Persistence.saveTabs();
 					Persistence.globalTabMutator.value = Persistence.currentTabIndex;
 				}
-				if (Persistence.settings.automaticCacheClearDays < 100000) {
-					await dev?._initializedCompleter.future;
-					await Persistence.cleanupThreads(imageboardsIncludingDev.toList(), Duration(days: Persistence.settings.automaticCacheClearDays));
+				if (!initialized) {
+					if (Persistence.settings.automaticCacheClearDays < 100000) {
+						await dev?._initializedCompleter.future;
+					}
+					await Persistence.cleanupThreads(imageboardsIncludingDev);
 				}
 			}
 			catch (e, st) {

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:async/async.dart';
+import 'package:chan/services/attachment_cache.dart';
 import 'package:chan/services/cookies.dart';
 import 'package:chan/services/html_error.dart';
 import 'package:chan/services/md5.dart';
@@ -19,6 +20,7 @@ import 'package:hive_flutter/hive_flutter.dart';
 import 'package:http_parser/http_parser.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:mutex/mutex.dart';
+import 'package:path/path.dart' as p;
 import 'package:pool/pool.dart';
 
 part 'media.g.dart';
@@ -26,7 +28,7 @@ part 'media.g.dart';
 extension HandleSpacesInPath on Uri {
 	String toStringFFMPEG() {
 		if (scheme == 'file') {
-			return Uri.decodeFull(path);
+			return toFilePath();
 		}
 		return toString();
 	}
@@ -80,8 +82,6 @@ class _TryForceFormatException implements Exception {
 
 @HiveType(typeId: 38)
 class MediaScan {
-	static final Map<String, MediaScan> _fileScans = {};
-	static final Map<Uri, MediaScan> _webScans = {};
 	@HiveField(0)
 	final bool hasAudio;
 	@HiveField(1)
@@ -130,6 +130,8 @@ class MediaScan {
 	});
 
 	static final _ffprobeLock = Mutex();
+	// The thumbnail and the reply box can ask for the same scan at the same time.
+	static final _scanDebouncer = EasyDebouncer<Uri, MediaScan>();
 	static late LazyBox<MediaScan> _mediaScanBox;
 
 	static Future<MediaScan> _scan(Uri file, {
@@ -137,18 +139,10 @@ class MediaScan {
 		String extraCookie = '',
 		bool deduplicateCookie = false,
 		int tries = 0,
-		bool force = false,
 		String? forceFormat
 	}) async {
 		try {
-			if (_webScans[file] case MediaScan scan when !force) {
-				return scan;
-			}
 			work() async {
-				// May be two simultaneous scans, so recheck after getting the lock
-				if (_webScans[file] case MediaScan scan when !force) {
-					return scan;
-				}
 				final headers2 = Map.of(headers);
 				if (file.scheme != 'file') {
 					headers2[HttpHeaders.cookieHeader] = await SeparatedCookieManager.getCookies(file, extraCookie, deduplicate: deduplicateCookie);
@@ -178,14 +172,15 @@ class MediaScan {
 				if (result.returnCode != 0) {
 					final files = <String, Uint8List>{};
 					if (result.returnCode == 1 && file.isScheme('file')) {
-						final stat = await File(file.path).stat();
+						final localFile = File.fromUri(file);
+						final stat = await localFile.stat();
 						if (stat.size == 0) {
 							throw MediaScanException(file, 1, 'File is empty');
 						}
 						if (stat.size < 50e3) {
 							// Try to get a message out of it. Maybe it's HTML or something
 							try {
-								final string = await File(file.path).readAsString();
+								final string = await localFile.readAsString();
 								if (extractHtmlError(string) case String error) {
 									throw MediaScanException(file, 1, error);
 								}
@@ -202,7 +197,7 @@ class MediaScan {
 						}
 						if (stat.size < 5e6 /* 5 MB */) {
 							try {
-								files[file.pathSegments.last] = await File(file.path).readAsBytes();
+								files[file.pathSegments.last] = await localFile.readAsBytes();
 							}
 							catch (e, st) {
 								// The file may not be accessible. just give up.
@@ -254,7 +249,7 @@ class MediaScan {
 					// Reddit progressive JPEG sometimes has PNG extension...
 					throw const _TryForceFormatException('mjpeg');
 				}
-				final scan = MediaScan(
+				return MediaScan(
 					hasAudio: audioStream != null,
 					duration: seconds == null ? null : DurationConversion.fromSeconds(seconds),
 					bitrate: (format['bit_rate'] as String?)?.tryParseInt,
@@ -270,10 +265,6 @@ class MediaScan {
 					format: format['format_name'] as String?,
 					forceFormat: forceFormat
 				);
-				if (file.scheme != 'file') {
-					_webScans[file] = scan;
-				}
-				return scan;
 			}
 			return await (await _ffprobeLock.protect<Wrapper<Future<MediaScan>>>(() async {
 				// Only start work within wrappper
@@ -287,11 +278,11 @@ class MediaScan {
 			})).value;
 		}
 		on _TryForceFormatException catch (e) {
-			return _scan(file, headers: headers, extraCookie: extraCookie, tries: tries, force: force, forceFormat: e.forceFormat, deduplicateCookie: deduplicateCookie);
+			return _scan(file, headers: headers, extraCookie: extraCookie, tries: tries, forceFormat: e.forceFormat, deduplicateCookie: deduplicateCookie);
 		}
 		on FormatException {
 			if (tries < 3) {
-				return _scan(file, headers: headers, extraCookie: extraCookie, tries: tries + 1, force: force, deduplicateCookie: deduplicateCookie);
+				return _scan(file, headers: headers, extraCookie: extraCookie, tries: tries + 1, deduplicateCookie: deduplicateCookie);
 			}
 			else {
 				rethrow;
@@ -299,40 +290,22 @@ class MediaScan {
 		}
 	}
 
-	static String _makeKey(String path) {
-		if (path.length <= 255) {
-			return path;
+	static String? _cacheKey(String path) {
+		// Temporary and offline files share the same key.
+		final String relativePath;
+		if (p.isWithin(AttachmentCache.offline.path, path) ||
+		    p.isWithin(Persistence.savedAttachmentsDirectory.path, path)) {
+			relativePath = p.relative(path, from: Persistence.documentsDirectory.path);
 		}
-		return base64.encode(md5.convert(utf8.encode(path)).bytes);
-	}
-
-	static Future<MediaScan?> cachedFileScan(String path) async {
-		final key = _makeKey(path);
-		MediaScan? result = _fileScans[key];
-		if (result == null) {
-			final fromDisk = await _mediaScanBox.get(key);
-			if (fromDisk == null) {
-				return null;
-			}
-			result = _fileScans[key] = fromDisk;
+		else if (p.isWithin(AttachmentCache.temporary.path, path) ||
+		    p.isWithin(Persistence.conversionCacheDirectory.path, path) ||
+		    p.isWithin(Persistence.inboxCacheDirectory.path, path)) {
+			relativePath = p.relative(path, from: Persistence.temporaryDirectory.path);
 		}
-		final size = File(path).statSync().size;
-		if (size != result.sizeInBytes) {
+		else {
 			return null;
 		}
-		return result;
-	}
-
-	static MediaScan? peekCachedFileScan(String path) {
-		final result = _fileScans[_makeKey(path)];
-		if (result == null) {
-			return null;
-		}
-		final size = File(path).statSync().size;
-		if (size != result.sizeInBytes) {
-			return null;
-		}
-		return result;
+		return utf8.encode(relativePath).length <= 255 ? relativePath : null;
 	}
 
 	static Future<MediaScan> scan(Uri file, {
@@ -341,22 +314,36 @@ class MediaScan {
 		bool deduplicateCookie = false,
 		bool force = false
 	}) async {
-		if (file.scheme == 'file') {
-			if (!force) {
-				final cached = await cachedFileScan(file.path);
-				if (!force && cached != null) {
-					return cached;
-				}
+		if (file.scheme != 'file') {
+			if (_dummyScans[file] case final scan? when !force) {
+				return scan;
 			}
-			// Not cached or file size doesn't match
-			final scan = await _scan(file, force: force, deduplicateCookie: deduplicateCookie);
-			final key = _makeKey(file.path);
-			_fileScans[key] = scan;
-			await _mediaScanBox.put(key, scan);
-			return scan;
+			return _scanDebouncer.debounce(file, () => _scan(file, headers: headers, extraCookie: extraCookie, deduplicateCookie: deduplicateCookie));
 		}
-		else {
-			return _scan(file, headers: headers, extraCookie: extraCookie, force: force, deduplicateCookie: deduplicateCookie);
+		final path = file.toFilePath();
+		final relativePath = _cacheKey(path);
+		if (relativePath == null) {
+			// Not caching
+			return _scanDebouncer.debounce(file, () => _scan(file));
+		}
+		if (!force) {
+			final cached = await _mediaScanBox.get(relativePath);
+			if (cached != null && File(path).statSync().size == cached.sizeInBytes) {
+				return cached;
+			}
+		}
+		// Not cached or file size doesn't match
+		return _scanDebouncer.debounce(file, () async {
+			final scan = await _scan(file);
+			await _mediaScanBox.put(relativePath, scan);
+			return scan;
+		});
+	}
+
+	static Future<void> cacheForFile(File file, MediaScan scan) async {
+		final key = _cacheKey(file.path);
+		if (key != null) {
+			await _mediaScanBox.put(key, scan);
 		}
 	}
 
@@ -396,15 +383,31 @@ class MediaScan {
 		}
 	}
 
-	@visibleForTesting
-	static void addDummyScan(Uri uri, MediaScan scan) {
-		_webScans[uri] = scan;
+	static Future<void> pruneFileScans() async {
+		final staleScanKeys = <String>[];
+		for (final path in _mediaScanBox.keys.cast<String>().toList()) {
+			if (p.isAbsolute(path) || !path.contains(p.separator)) {
+				// Legacy absolute paths and hashes.
+				staleScanKeys.add(path);
+				continue;
+			}
+			if (await Persistence.temporaryDirectory.file(path).exists() ||
+			    await Persistence.documentsDirectory.file(path).exists()) {
+				continue;
+			}
+			staleScanKeys.add(path);
+		}
+		if (staleScanKeys.isNotEmpty) {
+			await _mediaScanBox.deleteAll(staleScanKeys);
+			await _mediaScanBox.compact();
+		}
 	}
 
-	static Future<void> clearCache() async {
-		_fileScans.clear();
-		await _mediaScanBox.deleteAll(_mediaScanBox.keys);
-		await _mediaScanBox.compact();
+	static final _dummyScans = <Uri, MediaScan>{};
+
+	@visibleForTesting
+	static void addDummyScan(Uri uri, MediaScan scan) {
+		_dummyScans[uri] = scan;
 	}
 
 	bool get isAudioOnly => videoFramerate?.isNaN ?? true;
@@ -478,6 +481,8 @@ class MediaScan {
 	String toString() => 'MediaScan(hasAudio: $hasAudio, duration: $duration, bitrate: $bitrate, width: $width, height: $height, codec: $codec, videoFramerate: $videoFramerate, sizeInBytes: $sizeInBytes, metadata: $metadata, format: $format, pixFmt: $pixFmt, videoBitrate: $videoBitrate, audioBitrate: $audioBitrate)';
 }
 
+typedef SoundSource = ({File file, Duration? duration});
+
 class MediaConversion {
 	final progress = ValueNotifier<double?>(null);
 	bool _disposedProgress = false;
@@ -495,8 +500,8 @@ class MediaConversion {
 	({int attempts, double factor}) _scaleDownRetry = (attempts: 0, factor: 1);
 	int _randomizeChecksumNoiseFactor = 1;
 	int _durationArgumentFactor = 1;
-	final (Uri, Map<String, String>, String)? soundSource;
-	final bool requiresSubdirectory;
+	final SoundSource? soundSource;
+	File? outputFile;
 	bool copyStreams;
 	final bool removeMetadata;
 	final bool randomizeChecksum;
@@ -521,7 +526,6 @@ class MediaConversion {
 		this.extraCookie = '',
 		this.deduplicateCookie = false,
 		this.soundSource,
-		this.requiresSubdirectory = false,
 		this.copyStreams = false,
 		this.removeMetadata = false,
 		this.randomizeChecksum = false,
@@ -533,7 +537,7 @@ class MediaConversion {
 		Map<String, String> headers = const {},
 		String extraCookie = '',
 		bool deduplicateCookie = false,
-		(Uri, Map<String, String>, String)? soundSource,
+		SoundSource? soundSource,
 		bool copyStreams = false,
 		bool stripAudio = false,
 		int? maximumSizeInBytes,
@@ -563,7 +567,7 @@ class MediaConversion {
 		Map<String, String> headers = const {},
 		String extraCookie = '',
 		bool deduplicateCookie = false,
-		(Uri, Map<String, String>, String)? soundSource,
+		SoundSource? soundSource,
 		required bool copyStreams
 	}) {
 		return MediaConversion(
@@ -573,7 +577,6 @@ class MediaConversion {
 			extraCookie: extraCookie,
 			deduplicateCookie: deduplicateCookie,
 			soundSource: soundSource,
-			requiresSubdirectory: true,
 			copyStreams: copyStreams
 		);
 	}
@@ -586,7 +589,7 @@ class MediaConversion {
 		Map<String, String> headers = const {},
 		String extraCookie = '',
 		bool deduplicateCookie = false,
-		(Uri, Map<String, String>, String)? soundSource,
+		SoundSource? soundSource,
 		bool removeMetadata = false,
 		bool randomizeChecksum = false,
 		bool copyStreams = false,
@@ -681,7 +684,10 @@ class MediaConversion {
 
 	static final _digitPattern = RegExp(r'\d');
 
-	File getDestination() {
+	File getDestination({Directory? directory}) {
+		if (outputFile case final file?) {
+			return file;
+		}
 		String subdir = inputFile.host;
 		String filename = inputFile.pathSegments.last;
 		if (subdir.isEmpty) {
@@ -694,16 +700,8 @@ class MediaConversion {
 			// Probably the other pathSegments are the unique parts
 			filename = inputFile.pathSegments.join('_');
 		}
-		final filenameParts = filename.split('.');
-		if (filenameParts.length > 1) {
-			filenameParts.removeLast();
-		}
-		final filenameWithoutExtension = filenameParts.join('.');
-		if (requiresSubdirectory) {
-			subdir += '/$filenameWithoutExtension';
-			Persistence.webmCacheDirectory.dir(subdir).createSync(recursive: true);
-		}
-		return Persistence.webmCacheDirectory.file('$subdir/$filenameWithoutExtension$cacheKey.$outputFileExtension');
+		final filenameWithoutExtension = FileExtension.getBasenameWithoutExtension(filename);
+		return (directory ?? Persistence.conversionCacheDirectory).file('$subdir/$filenameWithoutExtension$cacheKey.$outputFileExtension');
 	}
 
 	Future<MediaConversionResult?> getDestinationIfSatisfiesConstraints({bool tryOriginalFile = true}) async {
@@ -711,9 +709,9 @@ class MediaConversion {
 		File file = getDestination();
 		FileStat stat = await file.stat();
 		if (stat.type == FileSystemEntityType.notFound) {
-			if (tryOriginalFile && inputFile.scheme == 'file' && inputFile.path.afterLast('.') == outputFileExtension) {
+			if (tryOriginalFile && soundSource == null && inputFile.scheme == 'file' && inputFile.path.afterLast('.') == outputFileExtension) {
 				isOriginalFile = true;
-				file = File(inputFile.toStringFFMPEG());
+				file = File.fromUri(inputFile);
 				stat = await file.stat();
 				if (stat.type == FileSystemEntityType.notFound) {
 					return null;
@@ -723,9 +721,14 @@ class MediaConversion {
 				return null;
 			}
 		}
-		MediaScan? scan;
+		final MediaScan scan;
 		try {
-			scan = await MediaScan.scan(file.uri, headers: headers, extraCookie: extraCookie);
+			if (isOriginalFile) {
+				scan = cachedScan ??= await MediaScan.scan(inputFile);
+			}
+			else {
+				scan = await MediaScan.scan(file.uri);
+			}
 		}
 		catch (e, st) {
 			print('Error scanning existing file: $e');
@@ -750,9 +753,6 @@ class MediaConversion {
 		if (width > maxDimension || height > maxDimension) {
 			return null;
 		}
-		if (soundSource != null && isOriginalFile) {
-			return null;
-		}
 		if (scan.hasMetadata && removeMetadata) {
 			return null;
 		}
@@ -767,6 +767,7 @@ class MediaConversion {
 	}
 
 	Future<MediaConversionResult> start() async {
+		CachingDownload? download;
 		try {
 			await cancel();
 			progress.value = null;
@@ -780,7 +781,7 @@ class MediaConversion {
 				if (await convertedFile.exists()) {
 					await convertedFile.delete();
 				}
-				final scan = cachedScan = await MediaScan.scan(inputFile, headers: headers, extraCookie: extraCookie, force: true);
+				final scan = cachedScan ??= await MediaScan.scan(inputFile, headers: headers, extraCookie: extraCookie, deduplicateCookie: deduplicateCookie);
 				final isVideoOutput = {'mp4', 'webm', 'm3u8'}.contains(outputFileExtension);
 				int outputBitrate = targetBitrate ?? switch(scan.bitrate) {
 					int inputBitrate => switch ((scan.codec, outputFileExtension)) {
@@ -823,13 +824,12 @@ class MediaConversion {
 					}
 				}
 				bool passedFirstEvent = false;
-				if (soundSource case (final url, final headers, final extraCookie)) {
+				if (soundSource case final sound?) {
 					// Ideally this could be smarter, but it looks ok
 					// and works well enough to avoid huge file due to looping
 					// a high-res source with long audio.
 					outputBitrate = 400000;
-					final soundScan = await MediaScan.scan(url, headers: headers, extraCookie: extraCookie);
-					final soundDuration = soundScan.duration;
+					final soundDuration = sound.duration;
 					if (soundDuration != null) {
 						outputDurationInSeconds = max(outputDurationInSeconds ?? soundDuration.inSecondsFloat, soundDuration.inSecondsFloat);
 						// Use params for it to loop forever then cut off at the right time
@@ -868,18 +868,11 @@ class MediaConversion {
 					if (inputFile.scheme != 'file') {
 						inputHeaders[HttpHeaders.cookieHeader] = await SeparatedCookieManager.getCookies(inputFile, extraCookie, deduplicate: deduplicateCookie);
 					}
-					if (soundSource != null && inputFile.toStringFFMPEG().startsWith('http')) {
+					if (soundSource != null && (inputFile.isScheme('http') || inputFile.isScheme('https'))) {
 						// Proxy cache the video file, FFMPEG will try to read it repeatedly if looping
-						final digest = await VideoServer.instance.startCachingDownload(uri: inputUri, headers: headers, extraCookie: extraCookie);
-						inputUri = VideoServer.instance.getUri(digest);
+						final inputDownload = download = await VideoServer.instance.startCachingDownload(uri: inputUri, headers: headers, extraCookie: extraCookie);
+						inputUri = inputDownload.url;
 						inputHeaders = {};
-					}
-					Map<String, String> soundSourceHeaders = {};
-					if (soundSource case (final uri, final headers, final extraCookie) when uri.scheme != 'file') {
-						soundSourceHeaders = {
-							...headers,
-							HttpHeaders.cookieHeader: await SeparatedCookieManager.getCookies(uri, extraCookie, deduplicate: deduplicateCookie)
-						};
 					}
 					final bitrateString = copyStreams || outputBitrate == 0 ? null : '${(outputBitrate / 1000).floor()}K';
 					final args = [
@@ -900,12 +893,8 @@ class MediaConversion {
 							'-f', format
 						],
 						'-i', inputUri.toStringFFMPEG(),
-						if (soundSource case (final url, _, _)) ...[
-							if (soundSourceHeaders.isNotEmpty) ...[
-								'-headers',
-								soundSourceHeaders.entries.map((h) => "${h.key}: ${h.value}").join('\r\n')
-							],
-							'-i', url.toStringFFMPEG(),
+						if (soundSource case final sound?) ...[
+							'-i', sound.file.path,
 							if (maximumDurationInSeconds == null) ...[
 								'-shortest',
 								'-fflags', '+shortest',
@@ -1037,7 +1026,7 @@ class MediaConversion {
 					}
 					if (soundSource != null && (outputDurationInSeconds ?? 0) > 0) {
 						// Sometimes soundpost is cut off short for some unknown reason
-						final duration = (await MediaScan.scan(convertedFile.uri)).duration;
+						final duration = (await MediaScan.scan(convertedFile.uri, force: true)).duration;
 						if (duration != null && (duration.inSecondsFloat / outputDurationInSeconds!) < 0.3) {
 							// Video is much shorter, try again with larger target duration
 							_durationArgumentFactor += 2;
@@ -1068,6 +1057,7 @@ class MediaConversion {
 			}
 		}
 		finally {
+			unawaited(download?.dispose());
 			Future.delayed(const Duration(milliseconds: 2500), () {
 				if (!_disposedProgress) {
 					_disposedProgress = true;
