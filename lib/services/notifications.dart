@@ -23,7 +23,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_apns_only/flutter_apns_only.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:mutex/mutex.dart';
 import 'package:unifiedpush/unifiedpush.dart';
+
+part 'android_notifications.dart';
 
 sealed class PushNotification {
 	final ThreadOrPostIdentifier target;
@@ -84,18 +87,11 @@ class _ApnsNotificationsToken implements _NotificationsToken {
 	};
 }
 
-class _UnifiedPushNotificationsToken implements _NotificationsToken {
-	final String endpoint;
-	const _UnifiedPushNotificationsToken(this.endpoint);
-
-	@override
-	Map<String, String> toMap() => {
-		'type': 'up',
-		'endpoint': endpoint
-	};
-}
-
 const _platform = MethodChannel('com.moffatman.chan/notifications');
+
+String _makeNotificationThreadId(Map<String, String> map) {
+	return '${map['userId']}/${map['board']}/${map['threadId']}';
+}
 
 const kPushNotificationsHelp =
 	'Notifications for (You)s will be sent while the app is closed.\n'
@@ -162,7 +158,6 @@ Future<void> updateNotificationsBadgeCount() async {
 const _notificationSettingsApiRoot = 'https://push.chance.surf';
 //const _notificationSettingsApiRoot = 'http://localhost:3001';
 const _kProtocolVersion = 1;
-const _kVapid = 'BIWLEnki-wBHz1nqXomyJ82jlMRma-gJib52yxXXeGeOQDu5h5nPXR4DBaJTwKrJDrOPaKhFR7wC9YxHMQBFZHc';
 
 class Notifications {
 	static final Map<String, Notifications> _children = {};
@@ -179,7 +174,6 @@ class Notifications {
 	List<BoardWatch> get boardWatches => persistence.browserState.boardWatches;
 	static final Map<String, List<Map<String, dynamic>>> _unrecognizedByUserId = {};
 	static ApnsPushConnectorOnly? _apnsConnector;
-	static final List<Completer<String>> _unifiedPushNewEndpointCompleters = [];
 	static final _client = Dio(BaseOptions(
 		headers: {
 			HttpHeaders.userAgentHeader: 'Chance/$kChanceVersion'
@@ -276,51 +270,6 @@ class Notifications {
 	}
 
 	@pragma('vm:entry-point')
-	static Future<void> onNewUnifiedPushEndpoint(PushEndpoint endpoint, String instance) async {
-		Persistence.settings.lastUnifiedPushEndpoint = endpoint.url;
-		for (final completer in _unifiedPushNewEndpointCompleters) {
-			completer.complete(endpoint.url);
-		}
-		_unifiedPushNewEndpointCompleters.clear();
-		await _reinitializeChildren(allowDeleteAll: false);
-	}
-
-	@pragma('vm:entry-point')
-	static Future<void> onUnifiedPushUnregistered(String instance) async {
-		Persistence.settings.lastUnifiedPushEndpoint = null;
-		_reinitializeChildren(allowDeleteAll: false);
-	}
-
-	static String _makeNotificationThreadId(Map<String, String> map) {
-		return '${map['userId']}/${map['board']}/${map['threadId']}';
-	}
-
-	@pragma('vm:entry-point')
-	static Future<void> onUnifiedPushMessage(PushMessage message, String instance) async {
-		final notification = json.decode(utf8.decode(message.content)) as Map;
-		final data = (notification['data'] as Map).cast<String, String>();
-		if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-			_onMessage(data);
-		}
-		else {
-			FlutterLocalNotificationsPlugin().show(
-				data['postId']?.tryParseInt ?? data['threadId']!.parseInt,
-				notification['title'] as String?,
-				notification['body'] as String?,
-				NotificationDetails(
-					android: AndroidNotificationDetails(
-						'up', 'Unified Push',
-						importance: Importance.high,
-						priority: Priority.high,
-						groupKey: _makeNotificationThreadId(data)
-					)
-				),
-				payload: json.encode(data)
-			);
-		}
-	}
-
-	@pragma('vm:entry-point')
 	static Future<void> onAPNSLaunch(ApnsRemoteMessage message) async {
 		_onMessageOpenedApp(message.payload['data'] as Map);
 	}
@@ -335,92 +284,13 @@ class Notifications {
 		_onMessageOpenedApp(message.payload['data'] as Map);
 	}
 
-	@pragma('vm:entry-point')
-	static Future<void> _onLocalNotificationTapped(NotificationResponse response) async {
-		_onMessageOpenedApp(json.decode(response.payload!) as Map);
-	}
-
-	@pragma('vm:entry-point')
-	static Future<void> _onBackgroundLocalNotificationTapped(NotificationResponse response) async {
-		print('_onBackgroundLocalNotificationTapped(response: $response)');
-	}
-
-	static Future<String> _waitForNextUnifiedPushEndpoint() {
-		final completer = Completer<String>();
-		_unifiedPushNewEndpointCompleters.add(completer);
-		return completer.future;
-	}
-
-	static Future<void> tryUnifiedPushDistributor(String distributor) async {
-		final future = _waitForNextUnifiedPushEndpoint();
-		await UnifiedPush.saveDistributor(distributor);
-		await UnifiedPush.register(vapid: _kVapid);
-		final timeout = ExtendableTimeoutException.forKey(UnifiedPush, const Duration(seconds: 2));
-		await future.timeout(timeout.duration, onTimeout: () async {
-			await UnifiedPush.unregister();
-			throw timeout;
-		});
-	}
-
-	static Future<void> registerUnifiedPush() async {
-		if ((await UnifiedPush.getDistributor())?.isNotEmpty ?? false) {
-			return;
-		}
-		final distributors = await UnifiedPush.getDistributors();
-		if (distributors.length == 1) {
-			await UnifiedPush.saveDistributor(distributors.single);
-			await UnifiedPush.register(vapid: _kVapid);
-		}
-		for (final distributor in distributors) {
-			try {
-				await tryUnifiedPushDistributor(distributor);
-				return;
-			}
-			on TimeoutException {
-				print('UnifiedPush timed out waiting for $distributor endpoint');
-			}
-		}
-	}
-
-	static Future<void> initializeStatic() async {
+	static Future<void> initializeStatic({bool unifiedPushBackground = false}) async {
 		try {
 			Settings.instance.addListener(_didUpdateSettings);
 			_client.interceptors.add(LoggingInterceptor.instance);
 			Settings.instance.filterListenable.addListener(_didUpdateFilter);
 			if (Platform.isAndroid) {
-				await FlutterLocalNotificationsPlugin().initialize(
-					const InitializationSettings(
-						android: AndroidInitializationSettings('@drawable/ic_stat_clover')
-					),
-					onDidReceiveNotificationResponse: _onLocalNotificationTapped,
-					onDidReceiveBackgroundNotificationResponse: _onBackgroundLocalNotificationTapped
-				);
-				await FlutterLocalNotificationsPlugin().resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
-				await UnifiedPush.initialize(
-					onNewEndpoint: onNewUnifiedPushEndpoint,
-					onUnregistered: onUnifiedPushUnregistered,
-					onMessage: onUnifiedPushMessage
-				);
-				if (Persistence.settings.usePushNotifications ?? false) {
-					if (Persistence.settings.lastUnifiedPushEndpoint == null) {
-						// Force re-register of URL
-						await UnifiedPush.unregister();
-					}
-					await registerUnifiedPush();
-					if (Persistence.settings.lastUnifiedPushEndpoint == null) {
-						try {
-							await _waitForNextUnifiedPushEndpoint().timeout(const Duration(milliseconds: 300));
-						}
-						on TimeoutException {
-							// Throw async to report to crashlytics
-							Future.error(TimeoutException('Timed out waiting for initial UnifiedPush endpoint'));
-						}
-					}
-				}
-				final initial = await FlutterLocalNotificationsPlugin().getNotificationAppLaunchDetails();
-				if (initial?.didNotificationLaunchApp ?? false) {
-					_onMessageOpenedApp(json.decode(initial!.notificationResponse!.payload!) as Map);
-				}
+				await AndroidNotifications._initialize(unifiedPushBackground: unifiedPushBackground);
 			}
 			else if (Platform.isIOS || Platform.isMacOS) {
 				_apnsConnector = ApnsPushConnectorOnly();
@@ -451,8 +321,7 @@ class Notifications {
 					await _apnsConnector?.requestNotificationPermissions();
 				}
 				else if (Platform.isAndroid) {
-					await registerUnifiedPush();
-					await FlutterLocalNotificationsPlugin().resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
+					await AndroidNotifications._enable();
 				}
 			}
 			else if (usePushNotifications == false) {
@@ -460,7 +329,8 @@ class Notifications {
 					await _apnsConnector?.unregister();
 				}
 				else if (Platform.isAndroid) {
-					await UnifiedPush.unregister();
+					await AndroidNotifications._disable();
+					return;
 				}
 			}
 			// For true -> false transition
@@ -480,10 +350,7 @@ class Notifications {
 
 	static Future<_NotificationsToken?> _getToken() async {
 		if (Platform.isAndroid) {
-			final endpoint = Persistence.settings.lastUnifiedPushEndpoint;
-			if (endpoint != null) {
-				return _UnifiedPushNotificationsToken(endpoint);
-			}
+			return AndroidNotifications._getToken();
 		}
 		else if (Platform.isIOS || Platform.isMacOS) {
 			try {
@@ -722,12 +589,7 @@ class Notifications {
 						'Watched thread /${watch.board}/${watch.threadId} was ${deleted ? 'deleted' : 'archived'}',
 						'',
 						NotificationDetails(
-							android: AndroidNotificationDetails(
-								'up', 'Unified Push',
-								importance: Importance.high,
-								priority: Priority.high,
-								groupKey: _makeNotificationThreadId(payload)
-							),
+							android: AndroidNotifications._notificationDetails(payload),
 							iOS: DarwinNotificationDetails(
 								threadIdentifier: _makeNotificationThreadId(payload)
 							)

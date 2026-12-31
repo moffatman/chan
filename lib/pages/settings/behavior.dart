@@ -25,7 +25,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:provider/provider.dart';
-import 'package:unifiedpush/unifiedpush.dart';
 
 const _wifiSegments = {
 	AutoloadAttachmentsSetting.never: (null, 'Never'),
@@ -78,14 +77,13 @@ final behaviorSettings = [
 					if (Platform.isAndroid && usePushNotifications) CupertinoButton(
 						onPressed: () async {
 							try {
-								final currentDistributor = await UnifiedPush.getDistributor();
-								final distributors = await UnifiedPush.getDistributors();
+								final (:current, :providers) = await AndroidNotifications.getProviders();
 								if (!context.mounted) return;
 								final newDistributor = await showAdaptiveDialog<String>(
 									context: context,
 									barrierDismissible: true,
 									builder: (context) => AdaptiveAlertDialog(
-										title: const Text('UnifiedPush Distributor'),
+										title: const Text('Push Notification Provider'),
 										content: Column(
 											mainAxisSize: MainAxisSize.min,
 											children: [
@@ -107,10 +105,10 @@ final behaviorSettings = [
 											]
 										),
 										actions: [
-											...distributors.map((distributor) => AdaptiveDialogAction(
-												isDefaultAction: distributor == currentDistributor,
+											...providers.map((distributor) => AdaptiveDialogAction(
+												isDefaultAction: distributor == current,
 												onPressed: () => Navigator.pop(context, distributor),
-												child: Text(distributor == 'com.moffatman.chan' ? 'Firebase (requires Google services)' : distributor)
+												child: Text(distributor == AndroidNotifications.firebaseDistributor ? 'Firebase (requires Google services)' : distributor)
 											)),
 											AdaptiveDialogAction(
 												onPressed: () => Navigator.pop(context),
@@ -120,14 +118,13 @@ final behaviorSettings = [
 									)
 								);
 								if (newDistributor != null) {
-									await Notifications.tryUnifiedPushDistributor(newDistributor);
+									await AndroidNotifications.selectProvider(newDistributor);
 								}
 							}
 							catch (e, st) {
 								if (context.mounted) {
 									alertError(context, e, st);
 								}
-								Notifications.registerUnifiedPush();
 							}
 						},
 						child: const Icon(CupertinoIcons.wrench)

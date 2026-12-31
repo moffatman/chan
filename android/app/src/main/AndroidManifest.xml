@@ -18,7 +18,14 @@
             android:name="com.google.firebase.messaging.default_notification_icon"
             android:resource="@drawable/ic_stat_clover" />
         <meta-data android:name="firebase_analytics_collection_enabled" android:value="false" />
+        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
+        <meta-data android:name="firebase_messaging_notification_delegation_enabled" android:value="false" />
         <meta-data android:name="firebase_crashlytics_collection_enabled" android:value="false" />
+        <service android:name=".MainActivity$MessagingService" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
         <activity
             android:name=".MainActivity"
             android:launchMode="singleTask"
@@ -159,13 +166,6 @@
                 <data android:scheme="chance" />
             </intent-filter>
         </activity>
-        <receiver android:enabled="true"  android:name=".EmbeddedDistributor" android:exported="false">
-            <intent-filter>
-                <action android:name="org.unifiedpush.android.distributor.feature.BYTES_MESSAGE"/>
-                <action android:name="org.unifiedpush.android.distributor.REGISTER"/>
-                <action android:name="org.unifiedpush.android.distributor.UNREGISTER"/>
-            </intent-filter>
-        </receiver>
         <!-- for android N and below -->
         <receiver android:name=".ConnectivityBroadcastReceiver" android:exported="false">
             <intent-filter>
@@ -191,5 +191,6 @@
         </intent>
         <package android:name="com.google.android.apps.translate" />
         <package android:name="com.android.chrome" />
+        <package android:name="com.google.android.gms" />
     </queries>
 </manifest>

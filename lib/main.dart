@@ -89,7 +89,7 @@ final zeroValueNotifier = ValueNotifier(0);
 bool _promptedAboutCrashlytics = false;
 bool developerMode = false;
 
-Future<void> innerMain() async {
+Future<void> innerMain(List<String> args) async {
 	try {
 		final start = DateTime.now();
 		initializeRLimit();
@@ -129,7 +129,7 @@ Future<void> innerMain() async {
 		final videoServerTask = Task('videoServer', () async {
 			VideoServer.initializeStatic(await Persistence.createTemporaryDirectory());
 		}, [directoriesTask]);
-		final notificationsTask = Task('notifications', Notifications.initializeStatic, [persistenceTask, networkLoggingTask, tlsTask, firebaseTask]);
+		final notificationsTask = Task('notifications', () => Notifications.initializeStatic(unifiedPushBackground: args.contains('--unifiedpush-bg')), [persistenceTask, networkLoggingTask, tlsTask, firebaseTask]);
 		final updateDynamicColorsTask = Task('updateDynamicColors', updateDynamicColors, [persistenceTask]);
 		final initializeFontsTask = Task('initializeFonts', initializeFonts, [persistenceTask]);
 		final initializeNativeTranslationTask = Task('initializeNativeTranslation', initializeNativeTranslation);
@@ -173,10 +173,10 @@ Future<void> innerMain() async {
 	}
 }
 
-void main() async {
+void main(List<String> args) async {
 	if ((Platform.isAndroid || Platform.isIOS) && !developerMode) {
 		runZonedGuarded<Future<void>>(
-			innerMain,
+			() => innerMain(args),
 			(error, stack) => FirebaseCrashlytics.instance.recordError(
 				error, stack,
 				information: [
@@ -187,7 +187,7 @@ void main() async {
 		);
 	}
 	else {
-		await innerMain();
+		await innerMain(args);
 	}
 }
 

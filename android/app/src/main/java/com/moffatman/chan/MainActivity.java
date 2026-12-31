@@ -23,6 +23,8 @@ import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.util.Base64;
@@ -36,6 +38,10 @@ import androidx.activity.result.contract.ActivityResultContracts.CreateDocument;
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree;
 import androidx.annotation.NonNull;
 import androidx.documentfile.provider.DocumentFile;
+
+import com.google.firebase.messaging.FirebaseMessaging;
+import com.google.firebase.messaging.FirebaseMessagingService;
+import com.google.firebase.messaging.RemoteMessage;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -62,6 +68,7 @@ public class MainActivity extends FlutterFragmentActivity {
     private static final String STORAGE_CHANNEL = "com.moffatman.chan/storage";
     private static final String ANDROID_CHANNEL = "com.moffatman.chan/android";
     private static final String NOTIFICATIONS_CHANNEL = "com.moffatman.chan/notifications";
+    private static volatile MethodChannel notificationsChannel;
     private static final String CLIPBOARD_CHANNEL = "com.moffatman.chan/clipboard";
 
     private static final String AUDIO_CHANNEL = "com.moffatman.chan/audio";
@@ -132,6 +139,55 @@ public class MainActivity extends FlutterFragmentActivity {
             getWindow().addFlags(LEGACY_STATUS_BAR_FLAGS);
         }
         super.onCreate(savedInstanceState);
+    }
+
+    private static Map<String, String> takeFcmNotification(Intent intent) {
+        Bundle extras = intent == null ? null : intent.getExtras();
+        if (extras == null || extras.getString("google.message_id") == null) {
+            return null;
+        }
+        intent.removeExtra("google.message_id");
+        return new RemoteMessage(extras).getData();
+    }
+
+    @Override
+    public void onNewIntent(@NonNull Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        MethodChannel channel = notificationsChannel;
+        if (channel != null) {
+            Map<String, String> data = takeFcmNotification(intent);
+            if (data != null) {
+                channel.invokeMethod("fcmNotificationOpened", data);
+            }
+        }
+    }
+
+    @Override
+    public void cleanUpFlutterEngine(@NonNull FlutterEngine flutterEngine) {
+        notificationsChannel = null;
+        super.cleanUpFlutterEngine(flutterEngine);
+    }
+
+    public static class MessagingService extends FirebaseMessagingService {
+        @Override
+        public void onMessageReceived(@NonNull RemoteMessage message) {
+            forward("fcmMessage", message.getData());
+        }
+
+        @Override
+        public void onNewToken(@NonNull String token) {
+            forward("fcmTokenChanged", token);
+        }
+
+        private void forward(String method, Object value) {
+            new Handler(Looper.getMainLooper()).post(() -> {
+                MethodChannel channel = notificationsChannel;
+                if (channel != null) {
+                    channel.invokeMethod(method, value);
+                }
+            });
+        }
     }
 
     @NonNull
@@ -401,9 +457,46 @@ public class MainActivity extends FlutterFragmentActivity {
                     }
                 }
         );
-        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), NOTIFICATIONS_CHANNEL).setMethodCallHandler(
+        notificationsChannel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), NOTIFICATIONS_CHANNEL);
+        notificationsChannel.setMethodCallHandler(
                 (call, result) -> {
-                    if (call.method.equals("clearNotificationsWithProperties")) {
+                    if (call.method.equals("isFcmAvailable")) {
+                        try {
+                            result.success(getPackageManager().getApplicationInfo("com.google.android.gms", 0).enabled);
+                        } catch (PackageManager.NameNotFoundException e) {
+                            result.success(false);
+                        }
+                    }
+                    else if (call.method.equals("getFcmToken")) {
+                        FirebaseMessaging messaging = FirebaseMessaging.getInstance();
+                        messaging.getToken().addOnCompleteListener(task -> {
+                            if (task.isSuccessful()) {
+                                result.success(task.getResult());
+                            } else {
+                                result.error("FCM_REGISTRATION", String.valueOf(task.getException()), null);
+                            }
+                        });
+                    }
+                    else if (call.method.equals("enableFcmDelegation")) {
+                        FirebaseMessaging.getInstance().setNotificationDelegationEnabled(true)
+                                .addOnCompleteListener(task -> result.success(null));
+                    }
+                    else if (call.method.equals("deleteFcmToken")) {
+                        FirebaseMessaging messaging = FirebaseMessaging.getInstance();
+                        messaging.setNotificationDelegationEnabled(false)
+                                .continueWithTask(delegation -> messaging.deleteToken())
+                                .addOnCompleteListener(task -> {
+                                    if (task.isSuccessful()) {
+                                        result.success(null);
+                                    } else {
+                                        result.error("FCM_UNREGISTRATION", String.valueOf(task.getException()), null);
+                                    }
+                                });
+                    }
+                    else if (call.method.equals("getInitialFcmNotification")) {
+                        result.success(takeFcmNotification(getIntent()));
+                    }
+                    else if (call.method.equals("clearNotificationsWithProperties")) {
                         // Seems to be no way to find the notifications after they are posted
                         // Unfortunately have to cancel everything
                         NotificationManager nm = (NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
