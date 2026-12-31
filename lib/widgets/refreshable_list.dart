@@ -1684,6 +1684,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 	}
 
 	Future<void> _loadOmittedItems(RefreshableListItem<T> value) async {
+		if (_refreshableTreeItems.isItemLoadingOmittedItems(value.parentIds, value.id) != null) return;
 		final contentId = widget.id;
 		final previousList = originalList;
 		final previouslyLoadedIds = _getLoadedItemIds();
@@ -2579,9 +2580,11 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 			if (isHidden != TreeItemCollapseType.mutuallyChildCollapsed) {
 				final isPreview = isHidden == TreeItemCollapseType.parentPreview || isHidden == TreeItemCollapseType.mutuallyCollapsed;
 				final content = isPreview ? IgnorePointer(child: child) : child;
+				final cancelLoad = value.representsStubChildren || value.representsUnloadedPages.isNotEmpty
+					? loadingOmittedItems?.cancel : null;
 				child = Builder(builder: (context) => DefaultGestureDetector(
 					behavior: HitTestBehavior.translucent,
-					onTap: loadingOmittedItems?.cancel ?? () async {
+					onTap: cancelLoad ?? () async {
 						if (!value.representsStubChildren) {
 							if (value.isSyntheticParentOfId != null || isHidden == TreeItemCollapseType.parentOfDetachedSubtree) {
 								controller._lockSliverListAtKey(ValueKey(value._key));
