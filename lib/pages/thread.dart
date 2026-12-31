@@ -3115,7 +3115,7 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 										crossAxisAlignment: widget.reversed ? CrossAxisAlignment.start : CrossAxisAlignment.end,
 										mainAxisSize: MainAxisSize.min,
 										children: [
-											for (final buttons in [
+											for (final buttons in <List<(String, Widget, FutureOr<void> Function()?)>>[
 												[(describeCount(youIds.length, 'submission'), const Icon(CupertinoIcons.person, size: 19, applyTextScaling: true), youIds.isEmpty ? null : () {
 														WeakNavigator.push(context, PostsPage(
 															header: Container(
@@ -3392,8 +3392,9 @@ class _ThreadPositionIndicatorState extends State<_ThreadPositionIndicator> with
 															minimumSize: Size.zero,
 															onPressed: button.$3 == null ? null : () {
 																lightHapticFeedback();
-																button.$3?.call();
+																final ret = button.$3?.call();
 																_hideMenu();
+																return ret;
 															},
 															child: Row(
 																mainAxisSize: MainAxisSize.min,
