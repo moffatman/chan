@@ -2829,6 +2829,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		int batchFor(int id) => adapter.newRepliesAreLinear ? treeBatchForId(boundaries, _treeBatchOverrides, id) : 0;
 		bool inNewTree(int id) => id > firstBoundary || _treeBatchOverrides.any((batch) => batch.contains(id));
 		final batchRoots = List.generate(boundaries.length + 1, (_) => <_TreeNode<RefreshableListItem<T>>>[]);
+		final knownIds = linear.map((item) => item.id).toSet();
 
 		final Set<int> itemsWithOmittedReplies = {};
 
@@ -2930,6 +2931,9 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				// appends to the displayed order without making the reader backtrack.
 				Set<int>? acceptableParentIds;
 				parentIds.removeWhere((parentId) {
+					// Only wait for parents that can appear later in this tree.
+					// Otherwise the reply belongs at its normal position in the batch.
+					if (!knownIds.contains(parentId)) return true;
 					final parent = treeMap[parentId];
 					if (parent != null && adapter.getIsStub(parent.item.item)) return true;
 					if (batchFor(parentId) == batch) return false;
