@@ -364,7 +364,7 @@ packages:
     description:
       path: "."
       ref: chan_master
-      resolved-ref: "5491dfd05127ff3246651017605a72ca2efb41f1"
+      resolved-ref: a47ae825dab5724953e75090bbfd9de5d6e484af
       url: "https://github.com/moffatman/extended_image.git"
     source: git
     version: "8.3.1"
