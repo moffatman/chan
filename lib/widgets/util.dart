@@ -423,13 +423,13 @@ String formatDuration(Duration? d) {
 
 String formatFilesize(int sizeInBytes) {
 	if (sizeInBytes > kGB) {
-		return '${(sizeInBytes / kGB).toStringAsFixed(2)} GB';
+		return '${(sizeInBytes / kGB).toStringAsFixed(2)}\u00A0GB';
 	}
 	if (sizeInBytes > kMB) {
-		return '${(sizeInBytes / kMB).toStringAsFixed(1)} MB';
+		return '${(sizeInBytes / kMB).toStringAsFixed(1)}\u00A0MB';
 	}
 	else {
-		return '${(sizeInBytes / kKB).round()} KB';
+		return '${(sizeInBytes / kKB).round()}\u00A0KB';
 	}
 }
 
