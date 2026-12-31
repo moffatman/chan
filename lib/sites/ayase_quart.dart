@@ -119,7 +119,7 @@ class AyaseQuartArchive extends ImageboardSiteArchive {
 							board: board,
 							// This is wrong. but we don't really use this path
 							id: attachment.id,
-							ext: url.afterLast('.'),
+							ext: '.${url.afterLast('.')}',
 							filename: FileBasename.get(url),
 							url: url,
 							thumbnailUrl: 'https://$baseUrl${attachment.attributes['data-thumb_src']!}',
@@ -171,7 +171,7 @@ class AyaseQuartArchive extends ImageboardSiteArchive {
 					type: AttachmentType.fromFilename(url),
 					board: board,
 					id: originalServerFilename.beforeFirst('.'),
-					ext: url.afterLast('.'),
+					ext: '.${url.afterLast('.')}',
 					filename: file.querySelector('.fileText > a')!.text,
 					url: url,
 					thumbnailUrl: 'https://$baseUrl${img.attributes['data-thumb_src']!}',
