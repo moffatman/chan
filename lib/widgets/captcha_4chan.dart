@@ -1403,8 +1403,8 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 				}
 			}
 		}
-		_previousText = _solutionController.text;
-		_previousSelection = _solutionController.selection;
+		_previousText = newText;
+		_previousSelection = newSelection;
 		_solutionController.value = _solutionController.value.copyWith(
 			text: newText,
 			selection: newSelection,
