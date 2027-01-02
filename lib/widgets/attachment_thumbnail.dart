@@ -418,7 +418,7 @@ class AttachmentThumbnail extends StatelessWidget {
 			effectiveWidth = effectiveHeight;
 			effectiveHeight = tmp;
 		}
-		Widget thumbnail(bool useOriginal) => _build(
+		Widget thumbnail(BuildContext context, bool useOriginal) => _build(
 			context: context,
 			settings: settings,
 			effectiveWidth: effectiveWidth,
@@ -426,17 +426,17 @@ class AttachmentThumbnail extends StatelessWidget {
 			useOriginal: useOriginal
 		);
 		if (attachment.type != AttachmentType.image) {
-			return thumbnail(false);
+			return thumbnail(context, false);
 		}
 		if (overrideFullQuality ?? (settings.fullQualityThumbnails && !attachment.isRateLimited)) {
-			return thumbnail(true);
+			return thumbnail(context, true);
 		}
 		if (attachment.spoiler && !revealSpoilers && !settings.alwaysShowSpoilers) {
-			return thumbnail(false);
+			return thumbnail(context, false);
 		}
 		if (effectiveWidth <= 125 && effectiveHeight <= 125 && !attachment.thumbnailUrl.startsWith(thumbsApiPrefix)) {
 			// Don't even try to monitor for HQ caching
-			return thumbnail(false);
+			return thumbnail(context, false);
 		}
 		final imageboardKey = (site ?? context.watch<ImageboardSite?>())?.imageboard?.key;
 		final originalCacheTarget = AttachmentCache.target(imageboardKey, attachment);
@@ -444,7 +444,7 @@ class AttachmentThumbnail extends StatelessWidget {
 			stream: AttachmentCache.cached.where((cached) => cached == originalCacheTarget),
 			builder: (context, _) => FutureBuilder(
 				future: AttachmentCache.find(originalCacheTarget),
-				builder: (context, snapshot) => thumbnail(snapshot.hasData)
+				builder: (context, snapshot) => thumbnail(context, snapshot.hasData)
 			)
 		);
 	}
