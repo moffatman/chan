@@ -1832,13 +1832,11 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				// Only move replies with one parent until placement uses the same check.
 				final parent = adapter.getParentIds(entry.value).where((parent) => parent != id).toSet().trySingle;
 				if (parent == null || !items.containsKey(parent)) continue;
+				// Top-level OP replies stay in order with the other roots in their batch.
+				if (parent == adapter.opId && adapter.repliesToOPAreTopLevel) continue;
 				final destination = parent == adapter.opId ? 0 : treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, parent);
 				if (destination == openBatch) continue;
 				final safe = placed.contains(parent) || safeParents.putIfAbsent(parent, () {
-					// OP replies shown as roots append after the destination batch.
-					if (parent == adapter.opId && adapter.repliesToOPAreTopLevel) {
-						return rows.lastIndexWhere((row) => treeBatchForId(_treeBatchBoundaries, _treeBatchOverrides, row.id) == destination) >= firstVisibleIndex;
-					}
 					bool foundParent = false;
 					for (int i = 0; i < rows.length; i++) {
 						final row = rows[i];
