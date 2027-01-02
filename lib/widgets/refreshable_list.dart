@@ -3173,7 +3173,7 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				parentIds: parentIds,
 				colorDepth: isSynthetic ? encountered[node.id]?.colorDepth ?? 0 : null
 			);
-			item.options = item.options.copyWith(knownTreeChildCount: node.children.length);
+			item.options = item.options.copyWith(knownTreeChildCount: node.children.length + node.stubChildIds.length);
 			out.add(item);
 			if (isSynthetic) {
 				for (final child in node.children) {
