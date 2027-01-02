@@ -442,7 +442,7 @@ class ThreadRow extends StatelessWidget {
 		final textScaler = MediaQuery.textScalerOf(context);
 		final countersPlaceholderWidget = SizedBox(
 			height: textScaler.scale(20) + 5 + 5,
-			width: textScaler.scale(7.5) * countersSpan.toPlainText().length
+			width: settings.imagesOnRight ? double.infinity : textScaler.scale(7.5) * countersSpan.toPlainText().length
 		);
 		final countersPlaceholder = WidgetSpan(
 			alignment: PlaceholderAlignment.top,
