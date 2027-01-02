@@ -265,7 +265,7 @@ class Persistence extends ChangeNotifier {
 		}
 		return wifiCookies;
 	}
-	static final globalTabMutator = ValueNotifier(0);
+	static final globalTabMutator = EasyListenable();
 	static final recentSearchesListenable = EasyListenable();
 	static const settingsBoxName = 'settings';
 	static const settingsBoxKey = 'settings';

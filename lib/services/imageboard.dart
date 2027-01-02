@@ -665,6 +665,7 @@ class ImageboardRegistry extends ChangeNotifier {
 					_sites.remove(key);
 					Persistence.tabs.removeWhere((t) => t.imageboardKey == key);
 				}
+				final tabsWereRemoved = initialTabsLength != Persistence.tabs.length;
 				if (Persistence.tabs.contains(initialTab)) {
 					Persistence.currentTabIndex = Persistence.tabs.indexOf(initialTab);
 				}
@@ -675,11 +676,12 @@ class ImageboardRegistry extends ChangeNotifier {
 				else {
 					Persistence.currentTabIndex = min(Persistence.tabs.length - 1, initialTabIndex);
 				}
-				await Future.wait(Persistence.tabs.map((tab) => tab.initialize()));
-				if (initialTabsLength != Persistence.tabs.length) {
+				final tabInitializations = Future.wait(Persistence.tabs.map((tab) => tab.initialize()));
+				if (tabsWereRemoved) {
 					Persistence.saveTabs();
-					Persistence.globalTabMutator.value = Persistence.currentTabIndex;
+					Persistence.globalTabMutator.didUpdate();
 				}
+				await tabInitializations;
 				if (!initialized) {
 					if (Persistence.settings.automaticCacheClearDays < 100000) {
 						await dev?._initializedCompleter.future;

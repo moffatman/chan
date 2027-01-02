@@ -780,7 +780,7 @@ class ChanTabs extends ChangeNotifier {
 	}
 
 	void _onGlobalTabMutatorUpdate() {
-		browseTabIndex = Persistence.globalTabMutator.value;
+		browseTabIndex = Persistence.currentTabIndex;
 	}
 
 	void _onTabUpdate() {
