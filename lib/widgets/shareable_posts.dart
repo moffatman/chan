@@ -149,11 +149,11 @@ class _ShareablePostsState extends State<ShareablePosts> {
 					),
 					collapsedItemBuilder: ({
 						required BuildContext context,
+						required int id,
 						required Post? value,
 						required Set<int> collapsedChildIds,
 						required bool loading,
 						required bool showBody,
-						required List<int>? stubChildIds,
 						required bool dim,
 						required bool showChildCount
 					}) {

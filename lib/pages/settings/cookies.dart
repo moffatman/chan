@@ -566,11 +566,11 @@ class _CookieSettingsPageState extends State<CookieSettingsPage> {
 					},
 					collapsedItemBuilder: ({
 						required context,
+						required id,
 						required value,
 						required collapsedChildIds,
 						required loading,
 						required showBody,
-						required stubChildIds,
 						required dim,
 						required showChildCount
 					}) {

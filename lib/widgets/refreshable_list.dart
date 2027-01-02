@@ -1219,11 +1219,11 @@ class RefreshableList<T extends Object> extends StatefulWidget {
 	final Widget Function(BuildContext context, T value, RefreshableListItemOptions options) itemBuilder;
 	final Widget Function({
 		required BuildContext context,
+		required int id,
 		required T? value,
 		required Set<int> collapsedChildIds,
 		required bool loading,
 		required bool showBody,
-		required List<int>? stubChildIds,
 		required bool dim,
 		required bool showChildCount
 	})? collapsedItemBuilder;
@@ -2456,12 +2456,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 		else if (value.representsStubChildren) {
 			child = widget.collapsedItemBuilder?.call(
 				context: context,
+				id: value.id,
 				value: null,
 				collapsedChildIds: value.representsKnownStubChildren.toSet(),
 				showChildCount: true,
 				loading: loadingOmittedItems != null,
 				showBody: false,
-				stubChildIds: value.representsKnownStubChildren,
 				dim: false
 			) ?? Container(
 				height: 30,
@@ -2510,12 +2510,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				final dim = value.isSyntheticParentOfId != null || isHidden == TreeItemCollapseType.mutuallyCollapsed;
 				final body = widget.collapsedItemBuilder?.call(
 					context: context,
+					id: value.id,
 					value: value.item,
 					collapsedChildIds: collapsedChildIds,
 					showChildCount: value.isSyntheticParentOfId == null,
 					loading: loadingOmittedItems != null,
 					showBody: true,
-					stubChildIds: null,
 					dim: dim
 				);
 				child = body ?? Stack(
@@ -2545,12 +2545,12 @@ class RefreshableListState<T extends Object> extends State<RefreshableList<T>> w
 				if (!isHidden.isHidden && !value.representsStubChildren && value.representsUnloadedPages.isEmpty) {
 					collapsed = widget.collapsedItemBuilder?.call(
 						context: context,
+						id: value.id,
 						value: value.item,
 						collapsedChildIds: value.treeDescendantIds,
 						showChildCount: value.isSyntheticParentOfId == null || isHidden == TreeItemCollapseType.collapsed,
 						loading: loadingOmittedItems != null,
 						showBody: value.isSyntheticParentOfId == null && (widget.treeAdapter?.collapsedItemsShowBody ?? false),
-						stubChildIds: null,
 						dim: dim
 					);
 				}

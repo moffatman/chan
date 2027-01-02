@@ -2272,11 +2272,11 @@ class ThreadPageState extends State<ThreadPage> {
 																},
 																collapsedItemBuilder: ({
 																	required BuildContext context,
+																	required int id,
 																	required Post? value,
 																	required Set<int> collapsedChildIds,
 																	required bool loading,
 																	required bool showBody,
-																	required List<int>? stubChildIds,
 																	required bool dim,
 																	required bool showChildCount
 																}) {
@@ -2342,15 +2342,16 @@ class ThreadPageState extends State<ThreadPage> {
 																		);
 																	}
 																	const style = TextStyle(fontSize: 16);
+																	// A loading row can briefly outlive the stubs it represents.
+																	final highlight = value != null || collapsedChildIds.isEmpty
+																		? _shouldHighlightPost(id)
+																		: collapsedChildIds.where((id) => zone.findPost(id)?.isStub != false)
+																			.fold<double>(0.0, (maxHighlight, id) => max(maxHighlight, _shouldHighlightPost(id)));
 																	final summary = IgnorePointer(
 																		child: Container(
 																			width: double.infinity,
 																			padding: const EdgeInsets.all(8),
-																			// A loading row can briefly outlive the stubs it represents.
-																			color: switch (([
-																				if (value != null) value.id,
-																				...(stubChildIds ?? <int>[]).where((id) => zone.findPost(id)?.isStub != false)
-																			]).fold(0.0, (t, i) => max(t, _shouldHighlightPost(i)))) {
+																			color: switch (highlight) {
 																				0.0 => null,
 																				double x => theme.primaryColorWithBrightness(0.1 * x)
 																			},
