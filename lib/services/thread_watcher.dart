@@ -304,9 +304,11 @@ class ThreadWatcher extends ChangeNotifier {
 		Thread newThread;
 		try {
 			final oldThread = await threadState.getThread();
-			if (oldThread != null && acceptCached != null) {
+			final lastPost = oldThread?.posts_.tryLast;
+			// A matching catalog page ID doesn't mean we've loaded that page's posts.
+			if (oldThread != null && acceptCached != null && lastPost?.isPageStub != true) {
 				if (site.getThreadFromCatalogCache(threadState.identifier, constraints: acceptCached) case final cached?) {
-					if (cached.posts_.tryLast?.id == oldThread.posts_.tryLast?.id || cached.replyCount == oldThread.replyCount) {
+					if (cached.posts_.tryLast?.id == lastPost?.id || cached.replyCount == oldThread.replyCount) {
 						// We know from catalog cache there are no new posts
 						oldThread.currentPage = cached.currentPage;
 						return false;
@@ -315,11 +317,11 @@ class ThreadWatcher extends ChangeNotifier {
 			}
 			if (site.isPaged) {
 				if (oldThread != null) {
-					final lastIncompletePageParentId = oldThread.posts_.tryLast?.parentId;
-					if (lastIncompletePageParentId != null && lastIncompletePageParentId.isNegative) {
+					final pageId = lastPost?.parentId;
+					if (pageId != null && pageId.isNegative && oldThread.posts_.tryLastWhere((p) => p.id == pageId)?.hasOmittedReplies == true) {
 						final newChildren = await site.getStubPosts(
 							oldThread,
-							[lastIncompletePageParentId],
+							[pageId],
 							priority: priority,
 							cancelToken: cancelToken
 						);
