@@ -137,7 +137,23 @@ class ReplyBox extends StatefulWidget {
 	createState() => ReplyBoxState();
 }
 
+/// Flutter defaults to the UI locale (en_US) for spellcheck. Request the
+/// device locale instead so users get regional spellings such as "colour".
+class _DeviceSpellCheckService extends DefaultSpellCheckService {
+	@override
+	Future<List<SuggestionSpan>?> fetchSpellCheckSuggestions(Locale locale, String text) {
+		final preferred = WidgetsBinding.instance.platformDispatcher.locale;
+		// Flutter's iOS spell checker expects at most two language tag components.
+		final language = Platform.isIOS && preferred.countryCode != null
+			? Locale(preferred.languageCode, preferred.countryCode)
+			: preferred;
+		return super.fetchSpellCheckSuggestions(language, text);
+	}
+}
+
 class ReplyBoxState extends State<ReplyBox> {
+	late final _subjectSpellCheck = SpellCheckConfiguration(spellCheckService: _DeviceSpellCheckService());
+	late final _commentSpellCheck = SpellCheckConfiguration(spellCheckService: _DeviceSpellCheckService());
 	final _textFieldKey = GlobalKey<AdaptiveTextFieldState>(debugLabel: 'ReplyBoxState._textFieldKey');
 	late final TextEditingController _textFieldController;
 	late final TextEditingController _nameFieldController;
@@ -2550,6 +2566,8 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 		final snippets = site.getBoardSnippets(widget.board.s);
 		const infiniteLimit = 1 << 50;
 		final settings = context.watch<Settings>();
+		final enableSpellCheck = settings.enableSpellCheck && !(isOnMac && isDevelopmentBuild) &&
+			WidgetsBinding.instance.platformDispatcher.nativeSpellCheckServiceDefined;
 		final postingPost = this.postingPost.value;
 		return CallbackShortcuts(
 			bindings: {
@@ -2581,7 +2599,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 								smartDashesType: SmartDashesType.disabled,
 								smartQuotesType: SmartQuotesType.disabled,
 								controller: _subjectFieldController,
-								spellCheckConfiguration: !settings.enableSpellCheck || (isOnMac && isDevelopmentBuild) ? null : const SpellCheckConfiguration(),
+								spellCheckConfiguration: enableSpellCheck ? _subjectSpellCheck : null,
 								maxLines: 1,
 								placeholder: 'Subject',
 								textCapitalization: TextCapitalization.sentences,
@@ -2688,7 +2706,7 @@ Future<_ReplyBoxFile?> _makeAttachment(PickedAttachment? originalAttachment, Fil
 														}
 													}
 												),
-												spellCheckConfiguration: !settings.enableSpellCheck || (isOnMac && isDevelopmentBuild) ? null : const SpellCheckConfiguration(),
+												spellCheckConfiguration: enableSpellCheck ? _commentSpellCheck : null,
 												contextMenuBuilder: (context, editableTextState) => AdaptiveTextSelectionToolbar.buttonItems(
 													anchors: editableTextState.contextMenuAnchors,
 													buttonItems: [
