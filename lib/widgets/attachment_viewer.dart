@@ -348,6 +348,8 @@ class AttachmentViewerController extends ChangeNotifier {
 	bool get isPrimary => _isPrimary;
 	/// A key to use to with ExtendedImage (to help maintain gestures when the image widget is replaced)
 	final gestureKey = GlobalKey<ExtendedImageGestureState>(debugLabel: 'AttachmentViewerController.gestureKey');
+	/// A key to use to with ExtendedImage (to help maintain Hero when the image widget is replaced)
+	final heroKey = GlobalKey(debugLabel: 'AttachmentViewerController.heroKey');
 	/// A key to use with CupertinoContextMenu share button
 	final contextMenuShareButtonKey = GlobalKey(debugLabel: 'AttachmentViewerController.contextMenuShareButtonKey');
 	/// A key to use with CupertinoContextMenu share button
@@ -1815,6 +1817,11 @@ class AttachmentViewer extends StatelessWidget {
 	}
 
 	Widget _buildImage(BuildContext context, Size? size, bool passedFirstBuild) {
+		// ExtendedImage moves the Hero into the gesture widget when decoding finishes.
+		Widget buildImageHero(Widget child, {bool inContextMenu = false}) => KeyedSubtree(
+			key: inContextMenu ? null : controller.heroKey,
+			child: _heroBuilder(child)
+		);
 		Uri source = controller.overrideSource ?? Uri.parse(attachment.thumbnailUrl);
 		final goodSource = controller.goodImageSource;
 		if (goodSource != null && (passedFirstBuild || controller._cachedFile != null || source.toString().length < 6)) {
@@ -1823,7 +1830,7 @@ class AttachmentViewer extends StatelessWidget {
 		final theme = context.watch<SavedTheme>();
 		if (source.toString().isEmpty) {
 			return ExtendedImageSlidePageHandler(
-				heroBuilderForSlidingPage: controller.isPrimary ? _heroBuilder : null,
+				heroBuilderForSlidingPage: controller.isPrimary ? buildImageHero : null,
 				child: Center(
 					child: AspectRatio(
 						aspectRatio: attachment.aspectRatio,
@@ -2024,7 +2031,7 @@ class AttachmentViewer extends StatelessWidget {
 						return null;
 					},
 					initGestureConfigHandler: (state) => _createGestureConfig(),
-					heroBuilderForSlidingPage: controller.isPrimary ? _heroBuilder : null
+					heroBuilderForSlidingPage: controller.isPrimary ? (child) => buildImageHero(child, inContextMenu: inContextMenu) : null
 				)
 			)
 		);
