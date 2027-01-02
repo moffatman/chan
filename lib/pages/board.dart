@@ -370,6 +370,7 @@ class BoardPageState extends State<BoardPage> {
 	DateTime? _lastCatalogUpdateTime;
 	bool _searching = false;
 	bool _skipNextIndicatorSwipe = false;
+	bool _extended = false;
 
 	CatalogVariant? get _defaultBoardVariant => context.read<Persistence?>()?.browserState.catalogVariants[board?.boardKey];
 	CatalogVariant? get _defaultGlobalVariant => context.read<ImageboardSite?>()?.defaultCatalogVariant;
@@ -1576,6 +1577,7 @@ class BoardPageState extends State<BoardPage> {
 														cancelToken: options.cancelToken
 													)).threads;
 													final list = catalog.values.toList();
+													_extended = false;
 													for (final thread in list) {
 														await thread.preinit(catalog: true);
 														await persistence?.getThreadStateIfExists(thread.identifier)?.ensureThreadLoaded();
@@ -1597,6 +1599,9 @@ class BoardPageState extends State<BoardPage> {
 													priority: RequestPriority.interactive,
 													cancelToken: cancelToken
 												).then((list) async {
+													if (list.isNotEmpty) {
+														_extended = true;
+													}
 													for (final thread in list) {
 														await thread.preinit(catalog: true);
 														await persistence?.getThreadStateIfExists(thread.identifier)?.ensureThreadLoaded();
@@ -1706,7 +1711,7 @@ class BoardPageState extends State<BoardPage> {
 																			GestureDetector(
 																				onLongPress: () {
 																					final position = _listController.scrollController?.tryPosition;
-																					if (position != null && position.extentAfter < 200 && position.extentBefore > 200) {
+																					if (position != null && (_extended || position.extentAfter < 200) && position.extentBefore > 200) {
 																						scrollToTop();
 																					}
 																					else {
