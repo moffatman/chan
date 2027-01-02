@@ -1146,15 +1146,22 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 		_lastGuesses = Chan4CustomCaptchaGuesses.dummy(answer, max(answer.length, 10));
 		numLetters = newGuess.numLetters;
 		final selection = _solutionController.selection;
-		_previousText = ''; // Force animation of all pickers
-		_solutionController.text = newGuess.guess;
-		_solutionController.selection = TextSelection(
-			baseOffset: min(numLetters - 1, selection.baseOffset),
-			extentOffset: min(numLetters, selection.extentOffset)
+		final focusSolution = mounted && context.read<MouseSettings>().supportMouse;
+		final value = TextEditingValue(
+			text: newGuess.guess,
+			selection: focusSolution
+				? const TextSelection(baseOffset: 0, extentOffset: 1)
+				: selection.copyWith(
+					baseOffset: min(numLetters - 1, selection.baseOffset),
+					extentOffset: min(numLetters, selection.extentOffset)
+				)
 		);
+		if (value != _solutionController.value) {
+			_previousText = ''; // Force animation of all pickers
+			_solutionController.value = value;
+		}
 		_guessConfidences = newGuess.confidences.toList();
-		if (mounted && context.read<MouseSettings>().supportMouse) {
-			_solutionController.selection = const TextSelection(baseOffset: 0, extentOffset: 1);
+		if (focusSolution) {
 			_solutionNode.requestFocus();
 		}
 		final chars = answer.split('');
@@ -1167,7 +1174,6 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 		try {
 			_lastGuesses = Chan4CustomCaptchaGuesses.dummy(wipAnswer ?? '000000', 10);
 			numLetters = _lastGuesses!.likelyNumLetters;
-			final selection = _solutionController.selection;
 			final lastResolvedPickerStuff = {
 				for (int i = 0; i < _pickerStuff.length; i++)
 					i: _getPickerStuffForWidgetIndex(i)
@@ -1186,12 +1192,14 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 			for (final orphan in lastResolvedPickerStuff.values) {
 				_orphanPickerStuff.add(orphan);
 			}
-			_previousText = ''; // Force animation of all pickers
-			_solutionController.text = newGuess.guess;
-			_solutionController.selection = TextSelection(
-				baseOffset: min(numLetters - 1, selection.baseOffset),
-				extentOffset: min(numLetters, selection.extentOffset)
+			final value = TextEditingValue(
+				text: newGuess.guess,
+				selection: const TextSelection(baseOffset: 0, extentOffset: 1)
 			);
+			if (value != _solutionController.value) {
+				_previousText = ''; // Force animation of all pickers
+				_solutionController.value = value;
+			}
 			_guessConfidences = newGuess.confidences.toList();
 			setState(() {}); // numLetters may have changed
 		}
@@ -1201,7 +1209,6 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 		}
 		if (mounted) {
 			// Always focus text box, since the guess is garbage
-			_solutionController.selection = const TextSelection(baseOffset: 0, extentOffset: 1);
 			_solutionNode.requestFocus();
 		}
 	}
@@ -1763,10 +1770,12 @@ class _Captcha4ChanCustomPageState extends State<Captcha4ChanCustomPage> {
 																	_orphanPickerStuff.add(orphan);
 																}
 															}
-															_solutionController.text = newGuessText;
-															_solutionController.selection = TextSelection(
-																baseOffset: min(numLetters - 1, selection.baseOffset),
-																extentOffset: min(numLetters, selection.extentOffset)
+															_solutionController.value = TextEditingValue(
+																text: newGuessText,
+																selection: TextSelection(
+																	baseOffset: min(numLetters - 1, selection.baseOffset),
+																	extentOffset: min(numLetters, selection.extentOffset)
+																)
 															);
 															setState(() {});
 														}
