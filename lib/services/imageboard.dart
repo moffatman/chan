@@ -582,6 +582,7 @@ final kDevBoard = ImageboardBoard(
 	webmAudioAllowed: false,
 	maxImageSizeBytes: 8000000,
 	maxWebmSizeBytes: 8000000,
+	maxCommentCharacters: 1800,
 	filesPerPost: 3
 );
 
