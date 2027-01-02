@@ -70,7 +70,7 @@ class PostThreadCombo {
 	String toString() => 'PostThreadCombo($imageboard, $thread, $post)';
 }
 
-typedef SavedPageMasterDetailPanesState = MultiMasterDetailPage5State<ImageboardScoped<ThreadWatch>, ImageboardScoped<ThreadOrPostIdentifier>, PostThreadCombo, ImageboardScoped<SavedPost>, ImageboardScoped<SavedAttachment>>;
+typedef SavedPageMasterDetailPanesState = MultiMasterDetailPage5State<ImageboardScoped<ThreadOrPostIdentifier>, ImageboardScoped<ThreadOrPostIdentifier>, PostThreadCombo, ImageboardScoped<SavedPost>, ImageboardScoped<SavedAttachment>>;
 
 /// As different archives may have slight mismatches
 ({Post post, Attachment attachment})? _findMatchingAttachment(Thread thread, Attachment a) {
@@ -351,6 +351,7 @@ class _SavedPageState extends State<SavedPage> {
 	_SavedThreadsLoader? _savedThreadsLoader;
 	/// for optimization and pagination of loading your posts
 	Map<(Imageboard, String), List<PostIdentifier>> _yourPostsLists = {};
+	late final ValueNotifier<ImageboardScoped<ThreadOrPostIdentifier>?> _watchedThreadsValueInjector;
 	late final ValueNotifier<ImageboardScoped<ThreadOrPostIdentifier>?> _savedThreadsValueInjector;
 	late final ValueNotifier<PostThreadCombo?> _yourPostsValueInjector;
 	bool _lastTickerMode = true;
@@ -364,6 +365,7 @@ class _SavedPageState extends State<SavedPage> {
 		_yourPostsListController = RefreshableListController();
 		_savedAttachmentsController = RefreshableListController();
 		_removeArchivedHack = EasyListenable();
+		_watchedThreadsValueInjector = ValueNotifier(null);
 		_savedThreadsValueInjector = ValueNotifier(null);
 		_yourPostsValueInjector = ValueNotifier(null);
 		_missingWatchedThreads = ValueNotifier([]);
@@ -429,6 +431,23 @@ class _SavedPageState extends State<SavedPage> {
 				child: Text(message)
 			)
 		);
+	}
+
+	void _onWatchedThreadsHistorySearch(String query) {
+		widget.masterDetailKey.currentState!.masterKey.currentState!.push(adaptivePageRoute(
+			builder: (context) => ValueListenableBuilder(
+				valueListenable: _watchedThreadsValueInjector,
+				builder: (context, ImageboardScoped<ThreadOrPostIdentifier>? selectedResult, child) {
+					return HistorySearchPage(
+						initialQuery: query,
+						initialWatchedThreadsOnly: true,
+						selectedResult: selectedResult,
+						onResultSelected: widget.masterDetailKey.currentState!.setValue1
+					);
+				}
+			),
+			settings: dontAutoPopSettings
+		));
 	}
 
 	void _onSavedThreadsHistorySearch(String query) {
@@ -639,8 +658,8 @@ class _SavedPageState extends State<SavedPage> {
 			id: 'saved',
 			key: widget.masterDetailKey,
 			paneCreator1: () =>
-				MultiMasterPane<ImageboardScoped<ThreadWatch>>(
-					initialValue: widget.initialThreadWatch,
+				MultiMasterPane<ImageboardScoped<ThreadOrPostIdentifier>>(
+					initialValue: widget.initialThreadWatch?.threadOrPostIdentifier,
 					navigationBar: AdaptiveBar(
 						title: const Text('Watched Threads'),
 						actions: [
@@ -803,7 +822,7 @@ class _SavedPageState extends State<SavedPage> {
 								)
 							),
 							itemBuilder: (itemContext, watch, options) {
-								final isSelected = selected(itemContext, watch.imageboard.scope(watch.item.$1));
+								final isSelected = selected(itemContext, watch.imageboard.scope(watch.item.$1.threadOrPostIdentifier));
 								final openInNewTabZone = context.read<OpenInNewTabZone?>();
 								return ImageboardScope(
 									imageboardKey: watch.imageboard.key,
@@ -950,7 +969,7 @@ class _SavedPageState extends State<SavedPage> {
 																	},
 																	onThreadSelected: (t) {
 																		final x = _watchedListController.items.firstWhere((w) => w.item.imageboard == t.imageboard && w.item.item.$1.threadIdentifier == t.item.identifier).item;
-																		setter(x.imageboard.scope(x.item.$1));
+																		setter(x.imageboard.scope(x.item.$1.threadOrPostIdentifier));
 																	},
 																	initialAttachment: initialAttachment,
 																	onChange: (attachment) {
@@ -963,20 +982,28 @@ class _SavedPageState extends State<SavedPage> {
 													);
 												}
 											),
-											onTap: () => setter(watch.imageboard.scope(watch.item.$1))
+											onTap: () => setter(watch.imageboard.scope(watch.item.$1.threadOrPostIdentifier))
 										)
 									)
 								);
 							},
-							filterHint: 'Search watched threads'
+							filterHint: 'Search watched threads',
+							filterAlternative: FilterAlternative(
+								name: 'full history',
+								suggestWhenFilterEmpty: true,
+								handler: _onWatchedThreadsHistorySearch
+							)
 						);
 					},
 					detailBuilder: (selectedThread, setter, poppedOut) {
+						WidgetsBinding.instance.addPostFrameCallback((_){
+							_watchedThreadsValueInjector.value = selectedThread;
+						});
 						return BuiltDetailPane(
 							widget: selectedThread != null ? ImageboardScope(
 								imageboardKey: selectedThread.imageboard.key,
 								child: ThreadPage(
-									thread: selectedThread.item.threadIdentifier,
+									thread: selectedThread.item.thread,
 									boardSemanticId: -4
 								)
 							) : _placeholder('Select a thread'),
@@ -1890,6 +1917,7 @@ class _SavedPageState extends State<SavedPage> {
 		_postListController.dispose();
 		_savedAttachmentsController.dispose();
 		_removeArchivedHack.dispose();
+		_watchedThreadsValueInjector.dispose();
 		_savedThreadsValueInjector.dispose();
 		_yourPostsValueInjector.dispose();
 		_missingWatchedThreads.dispose();

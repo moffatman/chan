@@ -1234,7 +1234,7 @@ class ChanTabs extends ChangeNotifier {
 					case 0:
 						final watched = _savedMasterDetailKey.currentState?.getValue1();
 						if (watched != null) {
-							return watched.imageboard.scope(watched.item.threadIdentifier);
+							return watched.thread;
 						}
 					case 1:
 						final saved = _savedMasterDetailKey.currentState?.getValue2();
@@ -1359,14 +1359,14 @@ class ChanTabs extends ChangeNotifier {
 		return false;
 	}
 
-	ImageboardScoped<ThreadWatch>? get selectedWatchedThread {
-		return _savedMasterDetailKey.currentState?.getValue1();
+	ImageboardScoped<ThreadIdentifier>? get selectedWatchedThread {
+		return _savedMasterDetailKey.currentState?.getValue1()?.thread;
 	}
-	set selectedWatchedThread(ImageboardScoped<ThreadWatch>? newWatchedThread) {
-		_savedMasterDetailKey.currentState?.setValue1(newWatchedThread);
+	set selectedWatchedThread(ImageboardScoped<ThreadIdentifier>? newWatchedThread) {
+		_savedMasterDetailKey.currentState?.setValue1(newWatchedThread?.threadOrPostIdentifier);
 	}
-	set selectedWatchedThreadWithoutAnimation(ImageboardScoped<ThreadWatch>? newWatchedThread) {
-		_savedMasterDetailKey.currentState?.setValue1(newWatchedThread, showAnimationsForward: false);
+	set selectedWatchedThreadWithoutAnimation(ImageboardScoped<ThreadIdentifier>? newWatchedThread) {
+		_savedMasterDetailKey.currentState?.setValue1(newWatchedThread?.threadOrPostIdentifier, showAnimationsForward: false);
 	}
 
 	Future<void> _animateTabList({int? index, Duration duration = const Duration(milliseconds: 500)}) async {
@@ -1576,12 +1576,12 @@ class ChanTabs extends ChangeNotifier {
 				_savedFakeTab.thread = thread;
 				if (notification.postId case final postId?) {
 					_savedFakeTab.initialPostId[thread] = postId;
-					if (selectedWatchedThread?.item == watch) {
+					if (selectedWatchedThread?.item == thread) {
 						_savedFakeTab.threadPageState?.scrollToPost(postId);
 					}
 				}
 				mainTabIndex = 1;
-				_savedMasterDetailKey.currentState?.setValue1(imageboard.scope(watch), showAnimationsForward: showAnimationsForward);
+				_savedMasterDetailKey.currentState?.setValue1(imageboard.scope(thread.threadOrPostIdentifier), showAnimationsForward: showAnimationsForward);
 			}
 		}
 	});

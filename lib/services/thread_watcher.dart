@@ -105,6 +105,7 @@ class ThreadWatch extends Watch {
 		'hiddenPosterIds': persistence?.getThreadStateIfExists(threadIdentifier)?.hiddenPosterIds
 	};
 	ThreadIdentifier get threadIdentifier => ThreadIdentifier(board, threadId);
+	ThreadOrPostIdentifier get threadOrPostIdentifier => ThreadOrPostIdentifier(board, threadId);
 
 	bool settingsEquals(ThreadWatch other) {
 		return other.push == push &&

@@ -35,12 +35,6 @@ class HistorySearchResult {
 	@override toString() => 'HistorySearchResult(thread: $thread, post: $post)';
 }
 
-enum _FilterSavedThreadsOnly {
-	everything,
-	savedThreads,
-	notSavedThreads
-}
-
 enum _FilterYourPostsOnly {
 	everything,
 	yourPosts,
@@ -62,6 +56,7 @@ class HistorySearchPage extends StatefulWidget {
 	final String initialQuery;
 	final ImageboardScoped<ThreadOrPostIdentifier>? selectedResult;
 	final ValueChanged<ImageboardScoped<ThreadOrPostIdentifier>?> onResultSelected;
+	final bool initialWatchedThreadsOnly;
 	final bool initialSavedThreadsOnly;
 	final bool initialYourPostsOnly;
 
@@ -69,6 +64,7 @@ class HistorySearchPage extends StatefulWidget {
 		required this.initialQuery,
 		required this.selectedResult,
 		required this.onResultSelected,
+		this.initialWatchedThreadsOnly = false,
 		this.initialSavedThreadsOnly = false,
 		this.initialYourPostsOnly = false,
 		super.key
@@ -98,7 +94,9 @@ class _HistorySearchPageState extends State<HistorySearchPage> {
 	bool? _filterHasAttachment;
 	bool? _filterContainsLink;
 	bool? _filterIsThread;
-	_FilterSavedThreadsOnly _filterSavedThreadsOnly = _FilterSavedThreadsOnly.everything;
+	bool? _filterWatchedThreadsOnly;
+	bool? _filterDownloadedThreadsOnly;
+	bool? _filterSavedThreadsOnly;
 	_FilterYourPostsOnly _filterYourPostsOnly = _FilterYourPostsOnly.everything;
 	late final RefreshableListController<ImageboardScoped<HistorySearchResult>> _listController;
 
@@ -107,8 +105,11 @@ class _HistorySearchPageState extends State<HistorySearchPage> {
 		super.initState();
 		_query = widget.initialQuery;
 		_listController = RefreshableListController();
+		if (widget.initialWatchedThreadsOnly) {
+			_filterWatchedThreadsOnly = true;
+		}
 		if (widget.initialSavedThreadsOnly) {
-			_filterSavedThreadsOnly = _FilterSavedThreadsOnly.savedThreads;
+			_filterSavedThreadsOnly = true;
 		}
 		if (widget.initialYourPostsOnly) {
 			_filterYourPostsOnly = _FilterYourPostsOnly.yourPosts;
@@ -138,10 +139,16 @@ class _HistorySearchPageState extends State<HistorySearchPage> {
 					(_filterBoard != null &&
 					(_filterBoard!.imageboard != threadState.imageboard ||
 						(_filterBoard!.item.name.isNotEmpty && _filterBoard!.item.name != threadState.board))) ||
+						switch (_filterWatchedThreadsOnly) {
+							null => false,
+							true => threadState.threadWatch == null,
+							false => threadState.threadWatch != null
+						} ||
+						((_filterDownloadedThreadsOnly ?? threadState.keepMediaOffline) != threadState.keepMediaOffline) ||
 						switch (_filterSavedThreadsOnly) {
-							_FilterSavedThreadsOnly.everything => false,
-							_FilterSavedThreadsOnly.savedThreads => threadState.savedTime == null,
-							_FilterSavedThreadsOnly.notSavedThreads => threadState.savedTime != null
+							null => false,
+							true => threadState.savedTime == null,
+							false => threadState.savedTime != null
 						} ||
 						switch (_filterYourPostsOnly) {
 							_FilterYourPostsOnly.everything || _FilterYourPostsOnly.notYourPosts => false,
@@ -458,15 +465,43 @@ class _HistorySearchPageState extends State<HistorySearchPage> {
 									}
 								),
 								const SizedBox(height: 16),
-								AdaptiveSegmentedControl<_FilterSavedThreadsOnly>(
-									groupValue: _filterSavedThreadsOnly,
+								AdaptiveSegmentedControl<NullSafeOptional>(
+									groupValue: _filterWatchedThreadsOnly.value,
 									children: const {
-										_FilterSavedThreadsOnly.notSavedThreads: (null, 'Only unsaved threads'),
-										_FilterSavedThreadsOnly.everything: (null, 'Any'),
-										_FilterSavedThreadsOnly.savedThreads: (null, 'Only saved threads'),
+										NullSafeOptional.false_: (null, 'Only unwatched threads'),
+										NullSafeOptional.null_: (null, 'Any'),
+										NullSafeOptional.true_: (null, 'Only watched threads'),
 									},
 									onValueChanged: (v) {
-										_filterSavedThreadsOnly = v;
+										_filterWatchedThreadsOnly = v.value;
+										setDialogState(() {});
+										anyChange = true;
+									}
+								),
+								const SizedBox(height: 16),
+								AdaptiveSegmentedControl<NullSafeOptional>(
+									groupValue: _filterDownloadedThreadsOnly.value,
+									children: const {
+										NullSafeOptional.false_: (null, 'Only undownloaded threads'),
+										NullSafeOptional.null_: (null, 'Any'),
+										NullSafeOptional.true_: (null, 'Only downloaded threads'),
+									},
+									onValueChanged: (v) {
+										_filterDownloadedThreadsOnly = v.value;
+										setDialogState(() {});
+										anyChange = true;
+									}
+								),
+								const SizedBox(height: 16),
+								AdaptiveSegmentedControl<NullSafeOptional>(
+									groupValue: _filterSavedThreadsOnly.value,
+									children: const {
+										NullSafeOptional.false_: (null, 'Only unsaved threads'),
+										NullSafeOptional.null_: (null, 'Any'),
+										NullSafeOptional.true_: (null, 'Only saved threads'),
+									},
+									onValueChanged: (v) {
+										_filterSavedThreadsOnly = v.value;
 										setDialogState(() {});
 										anyChange = true;
 									}
@@ -743,9 +778,17 @@ class _HistorySearchPageState extends State<HistorySearchPage> {
 											Text(_filterBoard!.imageboard.site.formatBoardName(_filterBoard!.item.name))
 									]
 								),
-								if (_filterSavedThreadsOnly == _FilterSavedThreadsOnly.savedThreads)
+								if (_filterWatchedThreadsOnly == true)
+									const Text('Watched Thread')
+								else if (_filterWatchedThreadsOnly == false)
+									const Text('Unwatched Thread'),
+								if (_filterDownloadedThreadsOnly == true)
+									const Text('Downloaded Thread')
+								else if (_filterDownloadedThreadsOnly == false)
+									const Text('Undownloaded Thread'),
+								if (_filterSavedThreadsOnly == true)
 									const Text('Saved Thread')
-								else if (_filterSavedThreadsOnly == _FilterSavedThreadsOnly.notSavedThreads)
+								else if (_filterSavedThreadsOnly == false)
 									const Text('Unsaved Thread'),
 								if (_filterYourPostsOnly == _FilterYourPostsOnly.yourPosts)
 									const Text('(You)')

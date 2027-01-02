@@ -826,6 +826,19 @@ class ImageboardScoped<T> {
 	String toString() => 'ImageboardScoped(${imageboard.key}, $item)';
 }
 
+extension ThreadIdentifierConversion on ImageboardScoped<ThreadIdentifier> {
+	ImageboardScoped<ThreadOrPostIdentifier> get threadOrPostIdentifier => imageboard.scope(item.threadOrPostIdentifier);
+}
+
+extension ThreadOrPostIdentifierConversion on ImageboardScoped<ThreadOrPostIdentifier> {
+	ImageboardScoped<ThreadIdentifier> get thread => imageboard.scope(item.thread);
+}
+
+extension WatchConversion on ImageboardScoped<ThreadWatch> {
+	ImageboardScoped<ThreadIdentifier> get threadIdentifier => imageboard.scope(item.threadIdentifier);
+	ImageboardScoped<ThreadOrPostIdentifier> get threadOrPostIdentifier => imageboard.scope(item.threadOrPostIdentifier);
+}
+
 class ImageboardCoalescedError extends ExtendedException {
 	final Map<Imageboard, (Object, StackTrace)> errors;
 	ImageboardCoalescedError(this.errors) : super(
