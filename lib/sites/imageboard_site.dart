@@ -1639,7 +1639,7 @@ class DraftPost {
 			if (thisLimit < limit) {
 				limit = thisLimit;
 			}
-			final thisSize = File(currentFiles[i].path).statSync().size;
+			final thisSize = currentFiles[i].scan?.sizeInBytes ?? File(currentFiles[i].path).statSync().size;
 			if (size + thisSize > limit) {
 				remainingFiles.insertAll(0, currentFiles.sublist(i));
 				currentFiles.removeRange(i, currentFiles.length);
