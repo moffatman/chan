@@ -422,8 +422,17 @@ String formatDuration(Duration? d) {
 }
 
 String formatFilesize(int sizeInBytes) {
+	if (sizeInBytes == 0) {
+		return '0\u00A0KB';
+	}
+	if (sizeInBytes % kGB == 0) {
+		return '${sizeInBytes ~/ kGB}\u00A0GB';
+	}
 	if (sizeInBytes > kGB) {
 		return '${(sizeInBytes / kGB).toStringAsFixed(2)}\u00A0GB';
+	}
+	if (sizeInBytes % kMB == 0) {
+		return '${sizeInBytes ~/ kMB}\u00A0MB';
 	}
 	if (sizeInBytes > kMB) {
 		return '${(sizeInBytes / kMB).toStringAsFixed(1)}\u00A0MB';
@@ -434,11 +443,20 @@ String formatFilesize(int sizeInBytes) {
 }
 
 String formatCount(int count) {
+	if (count == 0) {
+		return '0';
+	}
 	const kB = 1e9;
+	if (count % kB == 0) {
+		return '${count ~/ kB}B';
+	}
 	if (count > kB) {
 		return '${(count / kB).toStringAsFixed(2)}B';
 	}
 	const kM = 1e6;
+	if (count % kM == 0) {
+		return '${count ~/ kM}M';
+	}
 	if (count > kM) {
 		return '${(count / kM).toStringAsFixed(1)}M';
 	}
