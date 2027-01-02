@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:chan/models/attachment.dart';
@@ -22,6 +23,7 @@ import 'package:chan/util.dart';
 import 'package:chan/widgets/adaptive.dart';
 import 'package:chan/widgets/attachment_thumbnail.dart';
 import 'package:chan/widgets/cupertino_inkwell.dart';
+import 'package:chan/widgets/imageboard_icon.dart';
 import 'package:chan/widgets/util.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
@@ -264,31 +266,37 @@ class _AttachmentCacheBrowserPageState extends State<_AttachmentCacheBrowserPage
 		);
 	}
 
-	Widget _buildCacheEntry(BuildContext context, String title, String path, Map<String, Map<String, int>> cacheTree) {
+	Widget _buildCacheEntry(BuildContext context, String title, String path, Map<String, Map<String, int>> cacheTree, {bool initiallyExpanded = false}) {
 		final children = cacheTree[path];
 		if (children == null) {
 			final file = File(path);
 			final size = cacheTree[file.parent.path]![file.basename]!;
-			return AdaptiveListTile(
-				title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-				subtitle: Text(formatFilesize(size)),
-				leading: const Icon(CupertinoIcons.doc, size: 20),
-				trailing: AdaptiveIconButton(
-					icon: const Icon(CupertinoIcons.info, size: 20),
-					onPressed: () => alert(context, title, path, selectable: true)
-				),
-				onTap: () => _openCachedFile(context, file, size)
+			return _cacheRow(
+				title: title,
+				size: size,
+				onPressed: () => _openCachedFile(context, file, size)
 			);
 		}
 		final root = p.isWithin(AttachmentCache.offline.path, path) ? AttachmentCache.offline : AttachmentCache.temporary;
 		final relative = p.relative(path, from: root.path);
-		final threadState = p.split(relative).length == 3 ? Persistence.sharedThreadStateBox.get(relative) : null;
+		final parts = p.split(relative);
+		final site = path != root.path && parts.length <= 2 && parts.first != AttachmentCache.otherFolder
+			? ImageboardRegistry.instance.getImageboard(parts.first)?.site
+			: null;
+		final board = parts.length == 2 ? site?.persistence?.maybeGetBoard(title) : null;
+		final threadState = parts.length == 3 ? Persistence.sharedThreadStateBox.get(relative) : null;
 		final imageboard = threadState?.imageboard;
 		return _CacheDisclosure(
 			key: PageStorageKey(path),
-			title: title,
-			subtitle: formatFilesize(children.values.fold<int>(0, (a, b) => a + b)),
-			trailing: threadState == null || imageboard == null ? null : AdaptiveIconButton(
+			initiallyExpanded: initiallyExpanded,
+			title: switch (parts.length) {
+				1 => site?.name ?? title,
+				2 => site?.formatBoardName(title) ?? title,
+				_ => title
+			},
+			leading: site != null && (parts.length == 1 || board?.icon != null) ? ImageboardIcon(site: site, board: board, size: 20) : null,
+			size: children.values.fold<int>(0, (a, b) => a + b),
+			threadButton: threadState == null || imageboard == null ? null : AdaptiveIconButton(
 				icon: const Icon(CupertinoIcons.arrow_up_right_square, size: 20, semanticLabel: 'Open thread'),
 				onPressed: () async {
 					await openImageboardTarget(this.context, (imageboard, threadState.identifier.boardThreadOrPostIdentifier, null));
@@ -303,7 +311,7 @@ class _AttachmentCacheBrowserPageState extends State<_AttachmentCacheBrowserPage
 			body: (context) => Column(
 				children: [
 					for (final child in children.keys.toList()..sort())
-						_buildCacheEntry(context, child, p.join(path, child), cacheTree)
+						_buildCacheEntry(context, child, p.join(path, child), cacheTree, initiallyExpanded: children.length == 1)
 				]
 			)
 		);
@@ -343,17 +351,55 @@ class _AttachmentCacheBrowserPageState extends State<_AttachmentCacheBrowserPage
 	);
 }
 
+Widget _cacheRow({
+	required String title,
+	required int size,
+	required FutureOr<void> Function() onPressed,
+	Widget? trailing,
+	bool folder = false,
+	Widget? leading,
+	Widget? threadButton
+}) => CupertinoInkwell(
+	onPressed: onPressed,
+	padding: const EdgeInsetsDirectional.only(start: 16, end: 4, top: 2, bottom: 2),
+	child: Row(
+		children: [
+			leading ?? Icon(folder ? CupertinoIcons.folder : CupertinoIcons.doc, size: 20),
+			const SizedBox(width: 10),
+			Expanded(
+				child: Text(
+					title,
+					maxLines: 1,
+					overflow: TextOverflow.ellipsis,
+					style: folder ? CommonTextStyles.w600 : null
+				)
+			),
+			if (threadButton != null) threadButton,
+			const SizedBox(width: 8),
+			Text(
+				formatFilesize(size),
+				style: CommonTextStyles.w600.merge(CommonTextStyles.tabularFigures)
+			),
+			SizedBox(width: 44, height: 44, child: trailing)
+		]
+	)
+);
+
 class _CacheDisclosure extends StatefulWidget {
+	final bool initiallyExpanded;
 	final String title;
-	final String subtitle;
-	final Widget? trailing;
+	final Widget? leading;
+	final int size;
+	final Widget? threadButton;
 	final WidgetBuilder body;
 
 	const _CacheDisclosure({
 		required super.key,
+		required this.initiallyExpanded,
 		required this.title,
-		required this.subtitle,
-		this.trailing,
+		this.leading,
+		required this.size,
+		this.threadButton,
 		required this.body
 	});
 
@@ -363,6 +409,14 @@ class _CacheDisclosure extends StatefulWidget {
 
 class _CacheDisclosureState extends State<_CacheDisclosure> {
 	final _controller = ExpansibleController();
+
+	@override
+	void initState() {
+		super.initState();
+		if (widget.initiallyExpanded) {
+			_controller.expand();
+		}
+	}
 
 	@override
 	void dispose() {
@@ -379,38 +433,14 @@ class _CacheDisclosureState extends State<_CacheDisclosure> {
 				expanded: _controller.isExpanded,
 				child: ColoredBox(
 					color: ChanceTheme.primaryColorOf(context).withValues(alpha: 0.12),
-					child: CupertinoInkwell(
+					child: _cacheRow(
+						folder: true,
+						title: widget.title,
+						leading: widget.leading,
+						size: widget.size,
+						threadButton: widget.threadButton,
 						onPressed: _controller.toggle,
-						padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-						child: Row(
-							children: [
-								const Icon(CupertinoIcons.folder, size: 20),
-								const SizedBox(width: 10),
-								Expanded(
-									child: Column(
-										crossAxisAlignment: CrossAxisAlignment.start,
-										children: [
-											Text(
-												widget.title,
-												maxLines: 1,
-												overflow: TextOverflow.ellipsis,
-												style: const TextStyle(fontWeight: FontWeight.w600)
-											),
-											Text(
-												widget.subtitle,
-												style: TextStyle(
-													fontSize: 12,
-													color: ChanceTheme.primaryColorWithBrightness50Of(context)
-												)
-											)
-										]
-									)
-								),
-								if (widget.trailing case final trailing?) trailing,
-								const SizedBox(width: 8),
-								Icon(_controller.isExpanded ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 17)
-							]
-						)
+						trailing: Icon(_controller.isExpanded ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 17)
 					)
 				)
 			),
