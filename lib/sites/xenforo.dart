@@ -581,11 +581,15 @@ class SiteXenforo extends ImageboardSite with ForumSite {
 				return ee.querySelector('dt')?.text == 'Replies';
 			})?.querySelector('dd')?.text;
 			final replyCountMatch = _catalogReplyCountPattern.firstMatch(replyCountStr ?? '');
+			final lastPage = e.querySelectorAll('.structItem-pageJump a').tryLast?.text.tryParseInt ?? 1;
 			final int replyCount;
 			if (replyCountMatch != null) {
-				replyCount = int.parse(replyCountMatch.group(1)!) * switch(replyCountMatch.group(2)) {
-					'K' => 1000,
-					_ => 1
+				final rawCount = int.parse(replyCountMatch.group(1)!);
+				replyCount = switch(replyCountMatch.group(2)) {
+					// This is more accurate, will also avoid bogus unread count, since it will never be an overestimate
+					'K' when lastPage > 1 => (lastPage - 1) * postsPerPage,
+					'K' => rawCount * 1000,
+					_ => rawCount
 				};
 			}
 			else {
@@ -612,7 +616,7 @@ class SiteXenforo extends ImageboardSite with ForumSite {
 					// Placeholder entry for last new post. Then we can tell if the thread is modified or not.
 					if (replyCount > 0 && lastPostTime != null) Post(
 						board: board,
-						id: -(e.querySelectorAll('.structItem-pageJump a').tryLast?.text.tryParseInt ?? 1),
+						id: -lastPage,
 						text: '',
 						name: _parseUsernameFromLink(e.querySelector('.structItem-cell--latest a.username')),
 						time: _parseTime(lastPostTime),
