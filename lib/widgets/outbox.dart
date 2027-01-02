@@ -192,9 +192,9 @@ class QueueEntryWidget extends StatelessWidget {
 													Expanded(
 														child: Text(
 															switch (state) {
-																QueueStateSubmitting() => state.message ?? 'Submitting',
+																QueueStateSubmitting() => state.message,
 																QueueStateNeedsCaptcha() => 'Waiting',
-																QueueStateGettingCaptcha() => 'Getting captcha',
+																QueueStateGettingCaptcha() => state.message,
 																QueueStateWaitingWithCaptcha() => 'Waiting with captcha',
 																QueueStateIdle() => 'Draft',
 																QueueStateDeleted() || QueueStateFailed() || QueueStateDone() => switch (entry.isArchived) {

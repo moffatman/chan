@@ -53,8 +53,10 @@ class QueueStateNeedsCaptcha<P extends QueueEntry<P, T>, T> extends QueueState<P
 }
 
 class QueueStateGettingCaptcha<P extends QueueEntry<P, T>, T> extends QueueState<P, T> {
+	final String message;
 	final CancelToken? cancelToken;
 	QueueStateGettingCaptcha({
+		required this.message,
 		this.cancelToken
 	});
 	@override
@@ -62,9 +64,9 @@ class QueueStateGettingCaptcha<P extends QueueEntry<P, T>, T> extends QueueState
 	@override
 	bool get isSubmittable => false;
 	@override
-	String toString() => 'QueueStateGettingCaptcha(cancelToken: $cancelToken)';
+	String toString() => 'QueueStateGettingCaptcha(message: $message, cancelToken: $cancelToken)';
 	@override
-	String get idleName => 'Getting captcha';
+	String get idleName => message;
 }
 
 class QueueStateWaitingWithCaptcha<P extends QueueEntry<P, T>, T> extends QueueState<P, T> {
@@ -86,7 +88,7 @@ class QueueStateWaitingWithCaptcha<P extends QueueEntry<P, T>, T> extends QueueS
 typedef WaitMetadata = ({DateTime until, VoidCallback skip});
 
 class QueueStateSubmitting<P extends QueueEntry<P, T>, T> extends QueueState<P, T> {
-	final String? message;
+	final String message;
 	/// Can be called to skip current step (arbitrary delay?)
 	final WaitMetadata? wait;
 	final CancelToken? cancelToken;
@@ -102,7 +104,7 @@ class QueueStateSubmitting<P extends QueueEntry<P, T>, T> extends QueueState<P, 
 	@override
 	String toString() => 'QueueStateSubmitting(message: $message, wait: $wait, cancelToken: $cancelToken)';
 	@override
-	String get idleName => message ?? 'Submitting';
+	String get idleName => message;
 }
 
 class QueueStateFailed<P extends QueueEntry<P, T>, T> extends QueueState<P, T> {
@@ -305,7 +307,7 @@ sealed class QueueEntry<S extends QueueEntry<S, T>, T> extends ChangeNotifier {
 				return (
 					deadline: wait.until,
 					action: (_) => wait.skip(),
-					label: state.message ?? 'Waiting',
+					label: state.message,
 					highPriority: false
 				);
 			}
@@ -320,10 +322,11 @@ sealed class QueueEntry<S extends QueueEntry<S, T>, T> extends ChangeNotifier {
 			initialNeedsCaptchaState = initialState;
 			final cancelToken = CancelToken();
 			try {
-				_state = QueueStateGettingCaptcha(cancelToken: cancelToken);
 				final savedFields = site.loginSystem?.getSavedLoginFields();
 				if (useLoginSystem && savedFields != null) {
 					try {
+						_state = QueueStateGettingCaptcha(message: 'Logging in', cancelToken: cancelToken);
+						notifyListeners();
 						const timeout = Duration(seconds: 15);
 						final cancelToken2 = CancelToken();
 						cancelToken.whenCancel.then(cancelToken2.cancel);
@@ -344,10 +347,16 @@ sealed class QueueEntry<S extends QueueEntry<S, T>, T> extends ChangeNotifier {
 					}
 				}
 				else {
+					_state = QueueStateGettingCaptcha(message: 'Logging out', cancelToken: cancelToken);
+					notifyListeners();
 					await site.loginSystem?.logout(false, cancelToken);
 				}
+				_state = QueueStateGettingCaptcha(message: 'Getting captcha', cancelToken: cancelToken);
+				notifyListeners();
 				DateTime? tryAgainAt0;
 				final request = await _getCaptchaRequest(cancelToken);
+				_state = QueueStateGettingCaptcha(message: 'Solving captcha', cancelToken: cancelToken);
+				notifyListeners();
 				final captcha = await solveCaptcha(
 					getContext: () => ImageboardRegistry.instance.context,
 					beforeModal: initialState.beforeModal,
