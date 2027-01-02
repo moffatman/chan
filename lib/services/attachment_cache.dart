@@ -340,6 +340,38 @@ class AttachmentCache {
 		return (size: size, modified: newest ?? (await entry.stat()).modified);
 	}
 
+	static Future<void> deleteEntry(FileSystemEntity entry, int size) async {
+		final isTemporary = p.isWithin(temporary.path, entry.path);
+		final root = isTemporary ? temporary : offline;
+		final parts = p.split(p.relative(entry.path, from: root.path));
+		// A thread may have moved to offline storage since the browser opened.
+		if (parts.length >= 3 && parts.first != otherFolder && await Link(root.child(p.joinAll(parts.take(3)))).exists()) {
+			return;
+		}
+		try {
+			await entry.delete(recursive: entry is Directory);
+			if (isTemporary) {
+				temporaryBytes.value = max(0, temporaryBytes.value - size);
+			}
+		}
+		on PathNotFoundException {
+			// Already purged.
+		}
+		for (final preload in _preloads.values) {
+			if (preload.persistentState.keepMediaOffline == isTemporary) {
+				continue;
+			}
+			final directory = root.child(preload.persistentState.boxKey);
+			if (directory == entry.path || p.isWithin(entry.path, directory)) {
+				preload._cached.clear();
+			}
+			else if (p.isWithin(directory, entry.path)) {
+				final relative = p.relative(entry.path, from: directory);
+				preload._cached.removeWhere((filename) => filename == relative || filename.startsWith('$relative/'));
+			}
+		}
+	}
+
 	static void onTemporaryCacheCleared() {
 		for (final preload in _preloads.values) {
 			if (!preload.persistentState.keepMediaOffline) {

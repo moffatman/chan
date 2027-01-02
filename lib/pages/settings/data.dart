@@ -268,16 +268,97 @@ class _AttachmentCacheBrowserPageState extends State<_AttachmentCacheBrowserPage
 
 	Widget _buildCacheEntry(BuildContext context, String title, String path, Map<String, Map<String, int>> cacheTree, {bool initiallyExpanded = false}) {
 		final children = cacheTree[path];
+		final root = path == AttachmentCache.offline.path || p.isWithin(AttachmentCache.offline.path, path) ? AttachmentCache.offline : AttachmentCache.temporary;
+		final size = children?.values.fold<int>(0, (a, b) => a + b) ?? cacheTree[p.dirname(path)]![title]!;
+
+		Future<bool> deleteEntry() async {
+			final message = children == null ? 'Delete “$title”?' : 'Delete all files in “$title”?';
+			if (!await confirm(context, message, actionName: 'Delete')) {
+				return false;
+			}
+			try {
+				if (children == null) {
+					await AttachmentCache.deleteEntry(File(path), size);
+				}
+				else if (path == root.path) {
+					// The URL cache shares the temporary root but has its own section.
+					for (final site in children.entries) {
+						await AttachmentCache.deleteEntry(root.dir(site.key), site.value);
+					}
+				}
+				else {
+					await AttachmentCache.deleteEntry(Directory(path), size);
+				}
+				return true;
+			}
+			catch (e, st) {
+				if (context.mounted) {
+					alertError(context, e, st);
+				}
+				return false;
+			}
+		}
+
+		void removeBranch(String path) {
+			final children = cacheTree.remove(path);
+			if (children != null) {
+				for (final child in children.keys) {
+					removeBranch(p.join(path, child));
+				}
+			}
+		}
+
+		void removeRow() {
+			setState(() {
+				removeBranch(path);
+				// Update ancestor sizes and drop empty folders without rescanning the cache.
+				String child = path;
+				while (true) {
+					final parent = p.dirname(child);
+					final siblings = cacheTree[parent];
+					final name = p.basename(child);
+					if (siblings == null || !siblings.containsKey(name)) {
+						break;
+					}
+					if (cacheTree.containsKey(child)) {
+						siblings[name] = siblings[name]! - size;
+					}
+					else {
+						siblings.remove(name);
+					}
+					if (siblings.isEmpty) {
+						cacheTree.remove(parent);
+					}
+					child = parent;
+				}
+			});
+		}
+
+		Widget dismissible(Widget row) => Dismissible(
+			key: ValueKey(path),
+			direction: DismissDirection.endToStart,
+			background: const ColoredBox(
+				color: CupertinoColors.destructiveRed,
+				child: Align(
+					alignment: AlignmentDirectional.centerEnd,
+					child: Padding(
+						padding: EdgeInsets.all(12),
+						child: Icon(CupertinoIcons.delete, color: CupertinoColors.white)
+					)
+				)
+			),
+			confirmDismiss: (_) => deleteEntry(),
+			onDismissed: (_) => removeRow(),
+			child: row
+		);
+
 		if (children == null) {
-			final file = File(path);
-			final size = cacheTree[file.parent.path]![file.basename]!;
-			return _cacheRow(
+			return dismissible(_cacheRow(
 				title: title,
 				size: size,
-				onPressed: () => _openCachedFile(context, file, size)
-			);
+				onPressed: () => _openCachedFile(context, File(path), size)
+			));
 		}
-		final root = p.isWithin(AttachmentCache.offline.path, path) ? AttachmentCache.offline : AttachmentCache.temporary;
 		final relative = p.relative(path, from: root.path);
 		final parts = p.split(relative);
 		final site = path != root.path && parts.length <= 2 && parts.first != AttachmentCache.otherFolder
@@ -286,28 +367,34 @@ class _AttachmentCacheBrowserPageState extends State<_AttachmentCacheBrowserPage
 		final board = parts.length == 2 ? site?.persistence?.maybeGetBoard(title) : null;
 		final threadState = parts.length == 3 ? Persistence.sharedThreadStateBox.get(relative) : null;
 		final imageboard = threadState?.imageboard;
+		title = switch (parts.length) {
+			1 => site?.name ?? title,
+			2 => site?.formatBoardName(title) ?? title,
+			_ => title
+		};
 		return _CacheDisclosure(
 			key: PageStorageKey(path),
 			initiallyExpanded: initiallyExpanded,
-			title: switch (parts.length) {
-				1 => site?.name ?? title,
-				2 => site?.formatBoardName(title) ?? title,
-				_ => title
-			},
-			leading: site != null && (parts.length == 1 || board?.icon != null) ? ImageboardIcon(site: site, board: board, size: 20) : null,
-			size: children.values.fold<int>(0, (a, b) => a + b),
-			threadButton: threadState == null || imageboard == null ? null : AdaptiveIconButton(
-				icon: const Icon(CupertinoIcons.arrow_up_right_square, size: 20, semanticLabel: 'Open thread'),
-				onPressed: () async {
-					await openImageboardTarget(this.context, (imageboard, threadState.identifier.boardThreadOrPostIdentifier, null));
-					if (mounted) {
-						// Changing offline status moves the thread's files.
-						setState(() {
-							_cacheTree = _readCacheTree();
-						});
+			header: (controller) => dismissible(_cacheRow(
+				folder: true,
+				title: title,
+				leading: site != null && (parts.length == 1 || board?.icon != null) ? ImageboardIcon(site: site, board: board, size: 20) : null,
+				size: size,
+				onPressed: controller.toggle,
+				trailing: Icon(controller.isExpanded ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 17),
+				threadButton: threadState == null || imageboard == null ? null : AdaptiveIconButton(
+					icon: const Icon(CupertinoIcons.arrow_up_right_square, size: 20, semanticLabel: 'Open thread'),
+					onPressed: () async {
+						await openImageboardTarget(this.context, (imageboard, threadState.identifier.boardThreadOrPostIdentifier, null));
+						if (mounted) {
+							// Changing offline status moves the thread's files.
+							setState(() {
+								_cacheTree = _readCacheTree();
+							});
+						}
 					}
-				}
-			),
+				)
+			)),
 			body: (context) => Column(
 				children: [
 					for (final child in children.keys.toList()..sort())
@@ -387,19 +474,13 @@ Widget _cacheRow({
 
 class _CacheDisclosure extends StatefulWidget {
 	final bool initiallyExpanded;
-	final String title;
-	final Widget? leading;
-	final int size;
-	final Widget? threadButton;
+	final Widget Function(ExpansibleController) header;
 	final WidgetBuilder body;
 
 	const _CacheDisclosure({
 		required super.key,
 		required this.initiallyExpanded,
-		required this.title,
-		this.leading,
-		required this.size,
-		this.threadButton,
+		required this.header,
 		required this.body
 	});
 
@@ -433,15 +514,7 @@ class _CacheDisclosureState extends State<_CacheDisclosure> {
 				expanded: _controller.isExpanded,
 				child: ColoredBox(
 					color: ChanceTheme.primaryColorOf(context).withValues(alpha: 0.12),
-					child: _cacheRow(
-						folder: true,
-						title: widget.title,
-						leading: widget.leading,
-						size: widget.size,
-						threadButton: widget.threadButton,
-						onPressed: _controller.toggle,
-						trailing: Icon(_controller.isExpanded ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 17)
-					)
+					child: widget.header(_controller)
 				)
 			),
 			bodyBuilder: (context, _) => Padding(
